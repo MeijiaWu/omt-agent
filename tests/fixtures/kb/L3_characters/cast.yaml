@@ -1,0 +1,41 @@
+- zh: 阿格莱雅
+  en: Aglaea
+  ja: アグライア
+  status: curated
+  ja_first_person: 私
+  voice: {en: "Calm, courteous and formal.", ja: "落ち着いた丁寧語。"}
+- zh: 白厄
+  en: Phainon
+  ja: ファイノン
+  status: curated
+  ja_first_person: 僕
+  voice: {en: "Warm and earnest young man.", ja: "爽やかな青年口調。"}
+- zh: 缇宝
+  en: Tribbie
+  ja: トリビー
+  status: curated
+  ja_first_person: あたち
+  voice: {en: "Cheerful, childlike.", ja: "幼い口調。「し」を「ち」と発音する。"}
+  ja_bad_patterns: ['[のねよ]ち(?=[！？!?。、…」』―—\s]|$)']
+  ja_kana_map: {し: ち}
+  ja_kana_keep: [よし]
+- zh: 三月七
+  en: March 7th
+  ja: 三月なのか
+  status: seed
+  voice: {en: "Bubbly and talkative.", ja: "明るくおしゃべり。"}
+- zh: 丹恒
+  en: Dan Heng
+  ja: 丹恒
+  status: seed
+  voice: {en: "Reserved and concise.", ja: "寡黙で簡潔。"}
+- zh: 刃
+  en: Blade
+  ja: 刃
+  status: seed
+  voice: {en: "Terse and cold.", ja: "冷たく短い。"}
+- zh: 开拓者
+  en: Trailblazer
+  ja: 開拓者
+  status: curated
+  voice: {en: "Player character.", ja: "プレイヤーキャラクター。"}

@@ -1,0 +1,11 @@
+language: English
+naming:
+  - Use glossary renderings exactly; do not invent new names for glossary terms.
+punctuation:
+  - Use standard English punctuation; no full-width characters.
+register:
+  - Match each speaker's voice as described on the character card.
+gender:
+  - "⟦M:…⟧⟦F:…⟧ are gender branches: translate each branch separately and keep both markers."
+length:
+  - Keep lines short enough for a dialogue box.

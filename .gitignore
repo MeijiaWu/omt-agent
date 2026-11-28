@@ -1,0 +1,20 @@
+# 游戏原文和官方数据、真实知识库：不随公开版提供
+/data/
+/kb/
+
+# 运行产物、缓存、日志（基线的冻结记录除外）
+runs/*
+!runs/baseline/
+runs/baseline/*
+!runs/baseline/README.md
+!runs/baseline/FREEZE*.json
+!runs/baseline/SHA256SUMS*
+!runs/baseline/SUMMARY_*.md
+.cache/
+logs/
+
+# Python / 测试的中间产物
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.coverage

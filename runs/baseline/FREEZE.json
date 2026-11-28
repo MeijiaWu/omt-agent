@@ -1,0 +1,512 @@
+{
+  "freeze_id": "baseline_kb7_2026-11-27",
+  "frozen_at": "2026-11-28T06:06:35Z",
+  "status": "frozen_for_comparison_only_not_shipped",
+  "reason_not_shipped": "fix/r3 selected by pre-registered rule but blocked by 2 JA meaning reversals (E125), 5 JA Chinese residuals, 1 proper noun typo, 2 first-person errors; awaiting Phase A (fix2).",
+  "eval_tags": [
+    "kb7",
+    "gemma_kb7"
+  ],
+  "fingerprint": {
+    "kb": "5004bc4202022eac",
+    "code": "82e0eebe782429d2",
+    "judges": {
+      "kb7": {
+        "backend": "openai_compat",
+        "model": "local",
+        "cache_tag": null,
+        "model_path": "Q4_K_M.gguf"
+      },
+      "gemma_kb7": {
+        "backend": "openai_compat",
+        "model": "gemma-4-31b-it-qat-q4_0",
+        "cache_tag": null,
+        "model_path": "gemma-4-31B_q4_0-it.gguf"
+      }
+    },
+    "kb_sources": {
+      "L0_style/en.yaml": "c9bd019adbc9c3b4",
+      "L0_style/ja.yaml": "daa9132a1901f0ed",
+      "L1_universe/glossary.yaml": "6ae12e5411f24c9a",
+      "L2_region/amphoreus.yaml": "78be6ef2f7bfcc2e",
+      "L2_region/amphoreus_official.yaml": "efdb85f820fe4e1b",
+      "L2_region/amphoreus_run_verified.yaml": "f9ad061e67963fb6",
+      "L3_characters/cast.yaml": "4ba8323edadfa6d3"
+    }
+  },
+  "inputs": {
+    "dataset": {
+      "path": "data/ch4_amphoreus.clean.jsonl",
+      "lines": 5511,
+      "sha256": "a13891e9c94314a80e2c8019ec49927ca55fddf01fb8ce8bf21ce86d148bbbf0"
+    },
+    "official_refs": {
+      "path": "data/official/refs.jsonl",
+      "lines": 3831,
+      "match_counts": {
+        "exact": 3562,
+        "ambiguous": 136,
+        "scene": 133
+      },
+      "used_matches": [
+        "exact",
+        "scene"
+      ],
+      "sha256": "dc7a96ce265be417e64fae523aff530ecb70a0ca67b14f0f3718e911cad2729c"
+    },
+    "official_resources_in_prompt": [
+      "kb/L1_universe/glossary.yaml (universal official terms)",
+      "kb/L2_region/amphoreus_official.yaml (3.x official terms)",
+      "kb/L2_region/amphoreus_run_verified.yaml (3.x official terms verified against official VO/Fandom)",
+      "kb/L3_characters/cast.yaml (curated JA first-person pronouns & character voice; no full-sentence TM in prompt)"
+    ]
+  },
+  "selection": {
+    "rule": "release_ready=true on EN&JA; minimize gemma_kb7 (en+ja) penalty_per_100; tie threshold 0.01 -> kb7 sum",
+    "gemma_kb7_penalty_sum": {
+      "r1": 2.519,
+      "r2": 2.341,
+      "r3": 2.325
+    },
+    "kb7_penalty_sum": {
+      "r1": 1.44,
+      "r2": 1.266,
+      "r3": 1.266
+    },
+    "selected": "fix/r3",
+    "selection_bias_note": "Selected via gemma_kb7 from 3 runs; its Gemma score is optimistically biased. Report 3-run mean and range as pipeline capability."
+  },
+  "capability_fix_3runs": {
+    "kb7": {
+      "en": {
+        "mqm_mean": 99.85,
+        "mqm_min": 99.82,
+        "mqm_max": 99.88,
+        "penalty_per_100_mean": 0.155,
+        "penalty_per_100_min": 0.122,
+        "penalty_per_100_max": 0.184
+      },
+      "ja": {
+        "mqm_mean": 98.83,
+        "mqm_min": 98.72,
+        "mqm_max": 98.92,
+        "penalty_per_100_mean": 1.169,
+        "penalty_per_100_min": 1.082,
+        "penalty_per_100_max": 1.28
+      }
+    },
+    "gemma_kb7": {
+      "en": {
+        "mqm_mean": 99.44,
+        "mqm_min": 99.37,
+        "mqm_max": 99.47,
+        "penalty_per_100_mean": 0.563,
+        "penalty_per_100_min": 0.529,
+        "penalty_per_100_max": 0.631
+      },
+      "ja": {
+        "mqm_mean": 98.17,
+        "mqm_min": 98.11,
+        "mqm_max": 98.2,
+        "penalty_per_100_mean": 1.832,
+        "penalty_per_100_min": 1.796,
+        "penalty_per_100_max": 1.888
+      }
+    }
+  },
+  "full_run_noise_rms": {
+    "kb7_en": 0.0442,
+    "gemma_kb7_en": 0.0829,
+    "kb7_ja": 0.1432,
+    "gemma_kb7_ja": 0.0691
+  },
+  "diff_line_fraction": {
+    "en": 0.556,
+    "ja": 0.691
+  },
+  "runs": {
+    "trans": {
+      "r1": {
+        "release_ready": true,
+        "judges": {
+          "kb7": {
+            "en": {
+              "mqm_score": 99.84,
+              "penalty_per_100": 0.16,
+              "by_severity": {
+                "minor": 97,
+                "major": 17
+              },
+              "term_accuracy": 1.0,
+              "judge_coverage": 1.0,
+              "chrF": 46.99,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.62,
+              "penalty_per_100": 1.381,
+              "by_severity": {
+                "minor": 366,
+                "major": 211,
+                "critical": 6
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.06,
+              "chrF_n": 3695
+            }
+          },
+          "gemma_kb7": {
+            "en": {
+              "mqm_score": 99.37,
+              "penalty_per_100": 0.631,
+              "by_severity": {
+                "minor": 220,
+                "major": 70,
+                "critical": 6
+              },
+              "term_accuracy": 1.0,
+              "judge_coverage": 1.0,
+              "chrF": 46.99,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.03,
+              "penalty_per_100": 1.968,
+              "by_severity": {
+                "minor": 534,
+                "major": 288,
+                "critical": 11
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.06,
+              "chrF_n": 3695
+            }
+          }
+        },
+        "run_glossary_hash": {
+          "glossary/glossary_run.yaml": "40d8f1f34003f9ea"
+        }
+      },
+      "r2": {
+        "release_ready": true,
+        "judges": {
+          "kb7": {
+            "en": {
+              "mqm_score": 99.81,
+              "penalty_per_100": 0.188,
+              "by_severity": {
+                "minor": 89,
+                "major": 25
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 46.62,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.49,
+              "penalty_per_100": 1.514,
+              "by_severity": {
+                "minor": 362,
+                "major": 212,
+                "critical": 12
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.1,
+              "chrF_n": 3695
+            }
+          },
+          "gemma_kb7": {
+            "en": {
+              "mqm_score": 99.47,
+              "penalty_per_100": 0.534,
+              "by_severity": {
+                "minor": 223,
+                "major": 72,
+                "critical": 1
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 46.62,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 97.97,
+              "penalty_per_100": 2.03,
+              "by_severity": {
+                "minor": 495,
+                "major": 310,
+                "critical": 11
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.1,
+              "chrF_n": 3695
+            }
+          }
+        },
+        "run_glossary_hash": {
+          "glossary/glossary_run.yaml": "e1d6e96428e74c46"
+        }
+      },
+      "r3": {
+        "release_ready": true,
+        "judges": {
+          "kb7": {
+            "en": {
+              "mqm_score": 99.87,
+              "penalty_per_100": 0.131,
+              "by_severity": {
+                "minor": 94,
+                "major": 11
+              },
+              "term_accuracy": 0.9986,
+              "judge_coverage": 1.0,
+              "chrF": 46.74,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.76,
+              "penalty_per_100": 1.241,
+              "by_severity": {
+                "minor": 357,
+                "major": 176,
+                "critical": 7
+              },
+              "term_accuracy": 0.9993,
+              "judge_coverage": 1.0,
+              "chrF": 31.3,
+              "chrF_n": 3695
+            }
+          },
+          "gemma_kb7": {
+            "en": {
+              "mqm_score": 99.47,
+              "penalty_per_100": 0.526,
+              "by_severity": {
+                "minor": 211,
+                "major": 73,
+                "critical": 1
+              },
+              "term_accuracy": 0.9986,
+              "judge_coverage": 1.0,
+              "chrF": 46.74,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 97.95,
+              "penalty_per_100": 2.051,
+              "by_severity": {
+                "minor": 505,
+                "major": 306,
+                "critical": 12
+              },
+              "term_accuracy": 0.9993,
+              "judge_coverage": 1.0,
+              "chrF": 31.3,
+              "chrF_n": 3695
+            }
+          }
+        },
+        "run_glossary_hash": {
+          "glossary/glossary_run.yaml": "dbc21b37911eff6f"
+        }
+      }
+    },
+    "fix": {
+      "r1": {
+        "release_ready": true,
+        "judges": {
+          "kb7": {
+            "en": {
+              "mqm_score": 99.84,
+              "penalty_per_100": 0.16,
+              "by_severity": {
+                "minor": 97,
+                "major": 17
+              },
+              "term_accuracy": 1.0,
+              "judge_coverage": 1.0,
+              "chrF": 46.99,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.72,
+              "penalty_per_100": 1.28,
+              "by_severity": {
+                "minor": 371,
+                "major": 192,
+                "critical": 5
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.07,
+              "chrF_n": 3695
+            }
+          },
+          "gemma_kb7": {
+            "en": {
+              "mqm_score": 99.37,
+              "penalty_per_100": 0.631,
+              "by_severity": {
+                "minor": 220,
+                "major": 70,
+                "critical": 6
+              },
+              "term_accuracy": 1.0,
+              "judge_coverage": 1.0,
+              "chrF": 46.99,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.11,
+              "penalty_per_100": 1.888,
+              "by_severity": {
+                "minor": 543,
+                "major": 273,
+                "critical": 10
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.07,
+              "chrF_n": 3695
+            }
+          }
+        },
+        "run_glossary_hash": {
+          "glossary/glossary_run.yaml": "40d8f1f34003f9ea"
+        }
+      },
+      "r2": {
+        "release_ready": true,
+        "judges": {
+          "kb7": {
+            "en": {
+              "mqm_score": 99.82,
+              "penalty_per_100": 0.184,
+              "by_severity": {
+                "minor": 89,
+                "major": 24
+              },
+              "term_accuracy": 1.0,
+              "judge_coverage": 1.0,
+              "chrF": 46.62,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.92,
+              "penalty_per_100": 1.082,
+              "by_severity": {
+                "minor": 356,
+                "major": 155,
+                "critical": 4
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.12,
+              "chrF_n": 3695
+            }
+          },
+          "gemma_kb7": {
+            "en": {
+              "mqm_score": 99.47,
+              "penalty_per_100": 0.529,
+              "by_severity": {
+                "minor": 223,
+                "major": 71,
+                "critical": 1
+              },
+              "term_accuracy": 1.0,
+              "judge_coverage": 1.0,
+              "chrF": 46.62,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.19,
+              "penalty_per_100": 1.812,
+              "by_severity": {
+                "minor": 497,
+                "major": 295,
+                "critical": 4
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.12,
+              "chrF_n": 3695
+            }
+          }
+        },
+        "run_glossary_hash": {
+          "glossary/glossary_run.yaml": "e1d6e96428e74c46"
+        }
+      },
+      "r3": {
+        "release_ready": true,
+        "judges": {
+          "kb7": {
+            "en": {
+              "mqm_score": 99.88,
+              "penalty_per_100": 0.122,
+              "by_severity": {
+                "minor": 94,
+                "major": 9
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 46.74,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.86,
+              "penalty_per_100": 1.144,
+              "by_severity": {
+                "minor": 356,
+                "major": 169,
+                "critical": 4
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.31,
+              "chrF_n": 3695
+            }
+          },
+          "gemma_kb7": {
+            "en": {
+              "mqm_score": 99.47,
+              "penalty_per_100": 0.529,
+              "by_severity": {
+                "minor": 214,
+                "major": 73,
+                "critical": 1
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 46.74,
+              "chrF_n": 3642
+            },
+            "ja": {
+              "mqm_score": 98.2,
+              "penalty_per_100": 1.796,
+              "by_severity": {
+                "minor": 505,
+                "major": 293,
+                "critical": 3
+              },
+              "term_accuracy": 0.9997,
+              "judge_coverage": 1.0,
+              "chrF": 31.31,
+              "chrF_n": 3695
+            }
+          }
+        },
+        "run_glossary_hash": {
+          "glossary/glossary_run.yaml": "dbc21b37911eff6f"
+        }
+      }
+    }
+  },
+  "frozen_files_count": 96
+}

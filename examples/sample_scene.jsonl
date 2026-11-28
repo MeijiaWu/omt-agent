@@ -1,0 +1,12 @@
+{"id": "s1-01", "text": "欢迎来到奥赫玛，{NICKNAME}。这座城是<color=#f29e38>黄金裔</color>最后的庇护所。", "scene_id": "s1", "order": 1, "speaker": "阿格莱雅", "kind": "dialogue", "refs": {"en": "Welcome to Okhema, {NICKNAME}. This city is the last refuge of the Chrysos Heirs.", "ja": "オクヘイマへようこそ、{NICKNAME}。この街は黄金の裔の最後の拠り所です。"}}
+{"id": "s1-02", "text": "{M#他}{F#她}们说城外的黑潮又逼近了？", "scene_id": "s1", "order": 2, "speaker": "开拓者", "kind": "dialogue"}
+{"id": "s1-03", "text": "是的。若不夺回<color=#f29e38>火种</color>，翁法罗斯撑不过下一个纪元。", "scene_id": "s1", "order": 3, "speaker": "阿格莱雅", "kind": "dialogue"}
+{"id": "s1-04", "text": "听起来比我们想的还要麻烦……", "scene_id": "s1", "order": 4, "speaker": "三月七", "kind": "dialogue"}
+{"id": "s1-05", "text": "所以我需要你们踏上<color=#f29e38>逐火之旅</color>，去找<color=#f29e38>晨昏之钥</color>。", "scene_id": "s1", "order": 5, "speaker": "阿格莱雅", "kind": "dialogue"}
+{"id": "s1-06", "text": "……", "scene_id": "s1", "order": 6, "speaker": "开拓者", "kind": "dialogue"}
+{"id": "s2-01", "text": "雅努斯的门扉今天也很安静呢。", "scene_id": "s2", "order": 1, "speaker": "缇宝", "kind": "dialogue"}
+{"id": "s2-02", "text": "有你在，门就不会迷路。", "scene_id": "s2", "order": 2, "speaker": "白厄", "kind": "dialogue"}
+{"id": "s2-03", "text": "可是<color=#f29e38>晨昏之钥</color>不在了，泰坦的路会断掉的。", "scene_id": "s2", "order": 3, "speaker": "缇宝", "kind": "dialogue"}
+{"id": "s2-04", "text": "请出示<i>通行石</i>，否则不得入内。", "scene_id": "s2", "order": 4, "speaker": "守门人", "kind": "dialogue"}
+{"id": "s2-05", "text": "……", "scene_id": "s2", "order": 5, "speaker": "开拓者", "kind": "dialogue"}
+{"id": "s2-06", "text": "黑潮退去之前，我们得先赶到{RUBY_B#オクヘイマ}奥赫玛{RUBY_E#}。", "scene_id": "s2", "order": 6, "speaker": "白厄", "kind": "dialogue"}

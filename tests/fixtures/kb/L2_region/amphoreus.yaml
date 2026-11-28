@@ -1,0 +1,5 @@
+# 旧的 seed 层（对照实验：排除 amphoreus_official.yaml 后只剩这一层）
+terms:
+  - {zh: 黑潮, en: Dark Tide, ja: 黒い潮, type: concept, status: seed}
+lore:
+  - Sample setting note for tests.

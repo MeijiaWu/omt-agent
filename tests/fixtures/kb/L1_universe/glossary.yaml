@@ -1,0 +1,4 @@
+terms:
+  - {zh: 黄金, en: gold, ja: 黄金, type: concept, status: curated, strict: false, note: ordinary word; only matters inside longer names}
+ordinary: []
+not_terms: [迎刃而解]

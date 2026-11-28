@@ -1,0 +1,48 @@
+# 默认配置：全本地（llama.cpp server）。config/local.yaml 额外定义了独立 judge 后端
+cache_dir: .cache/llm
+
+backends:
+  # 本地 4090 上的 llama.cpp server（OpenAI 兼容接口）
+  local:
+    type: openai_compat
+    base_url: http://localhost:8080/v1
+    model: local
+    concurrency: 4          # 与 llama-server 的 --parallel 对齐
+    # 关闭思考模式（三选一或叠加；server 端 --reasoning-budget 0 最稳）
+    body: {cache_prompt: true, chat_template_kwargs: {enable_thinking: false}}
+    user_suffix: " /no_think"   # Qwen 系提示词级开关；模板不认 enable_thinking 时用
+    json_grammar: true          # false = 不发 response_format（模型直接吐结束符时试）
+  mock:
+    type: mock
+
+# 角色 → 后端（全部走本地模型）。
+roles:
+  context: local
+  terms: local
+  translate: local
+  review: local
+  edit: local
+  judge: local       # 和译者同模型 → 分数偏高；独立 judge 见 config/local.yaml 的 gemma_judge
+
+pipeline:
+  langs: [en, ja]
+  chunk_lines: 40
+  scene_concurrency: 8
+  scene_brief: true
+  dedup_max_len: 12
+  review_mode: all          # all | flagged | off | 0.2（抽样率）
+  edit_threshold: 5         # 单行 MQM 罚分 ≥ 5（≥1 个 major）才触发修订
+  max_edit_rounds: 2        # 第 2 轮只处理规则检查仍不过的行
+  verify_edits: true        # 修订候选先复核（规则 QA + Reviewer 只看改过的行），严格变好才采用，否则回滚
+  retranslate_fallback: true  # 修订后仍残留中文的行逐行重译（同一采用规则）
+  # 消融开关（默认全开）：
+  rule_fix: true            # false = 规则错误不触发修订，只靠 LLM 评审（reflection 基线）
+  prompt_glossary: true     # false = 译者提示词里不放术语表
+  prompt_personas: true     # false = 译者提示词里不放角色卡
+
+terms:
+  enabled: true             # false = 跳过 TermAgent（消融）
+  longtail_min_freq: 2      # 出现 < 2 次的新词不做全局决策（长尾放宽）
+  resolve_longtail: false
+  llm_extract: false        # true = 再用 LLM 批量抽一遍专名（召回更高，多花一次扫描）
+  batch_size: 25

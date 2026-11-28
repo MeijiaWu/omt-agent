@@ -1,0 +1,16 @@
+[project]
+name = "omt"
+version = "0.1.0"
+description = "Multi-agent CN->EN/JA game localization pipeline (HSR Amphoreus 3.0)"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["httpx", "pyyaml", "pydantic>=2"]
+
+[project.scripts]
+omt = "omt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
