@@ -27,9 +27,12 @@ pytest -q
 omt translate -i examples/sample_scene.jsonl -o runs/demo --kb tests/fixtures/kb --backend mock
 omt eval -r runs/demo --kb tests/fixtures/kb --judge --backend mock
 omt check -r runs/demo
+
+# 启动本地单句实时翻译网页版（http://127.0.0.1:8766，支持 local / mock 切换）
+python3 examples/web_demo.py --backend mock
 ```
 
-> 公开版测试结果应为 `92 passed, 5 skipped`（5 个跳过用例依赖未公开的内部脚本或数据抓取工具）。
+> 公开版测试结果应为 `94 passed, 5 skipped`（5 个跳过用例依赖未公开的内部脚本或数据抓取工具）。
 
 ## 数据与知识库格式
 
