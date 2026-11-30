@@ -3,21 +3,13 @@ import asyncio
 import json
 from pathlib import Path
 
-from omt.data import from_textmap_diff, load_jsonl
+from omt.data import load_jsonl
 from omt.evaluate import chrf, evaluate, load_rows
-from omt.kb.miner import mine
 from omt.kb.store import KnowledgeBase, Term
 from omt.markup import protect, restore, validate
 from omt.pipeline import Pipeline, build_ctx, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
-KB_DIR = ROOT / "tests/fixtures/kb"  # 公开版：自编的示例 KB（真实 KB 不公开）
-
-
-def _need(rel: str):
-    if not (ROOT / rel).exists():
-        pytest.skip(f"{rel} 不随公开版提供")
-
 
 
 def test_markup_roundtrip():
@@ -31,33 +23,16 @@ def test_markup_roundtrip():
 
 
 def test_kb_priority_and_longest_match(tmp_path):
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     hits = [t.zh for t in kb.lookup("黄金裔前往奥赫玛")]
     assert hits == ["黄金裔", "奥赫玛"]  # 最长匹配，不被“黄金”吃掉
     assert kb.terms["黑潮"].status == "curated"  # 官方核对条目覆盖 seed
-    kb = KnowledgeBase.load(KB_DIR, exclude=["amphoreus_official.yaml"])  # 对照组：只有 seed
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb", exclude=["amphoreus_official.yaml"])  # 对照组：只有 seed
     assert kb.terms["黑潮"].status == "seed"
     kb.add_term(Term(zh="黑潮", en="Black Tide", ja="黒潮", status="mined"))
     assert kb.terms["黑潮"].ja == "黒潮"  # mined 覆盖 seed
     kb.add_term(Term(zh="黑潮", en="Dark Wave", status="provisional", layer="run"))
     assert kb.terms["黑潮"].en == "Black Tide"  # 低优先级不能覆盖
-
-
-def _tm(tmp_path, name, d):
-    p = tmp_path / name
-    p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-    return p
-
-
-def test_miner_and_diff(tmp_path):
-    chs = _tm(tmp_path, "c.json", {"1": "晨昏之钥", "2": "去找<color=#f>晨昏之钥</color>吧。", "3": "晨昏之钥在哪？晨昏之钥很重要，真的很重要。", "4": "晨昏之钥"})
-    en = _tm(tmp_path, "e.json", {"1": "Key of Twilight", "2": "Find the <color=#f>Key of Twilight</color>.", "3": "x", "4": "Key of Twilight"})
-    ja = _tm(tmp_path, "j.json", {"1": "黄昏の鍵", "2": "<color=#f>黄昏の鍵</color>を探して。", "3": "x", "4": "黄昏の鍵"})
-    rows = mine(chs, en, ja, min_count=2, min_salience=1)
-    assert rows[0]["zh"] == "晨昏之钥" and rows[0]["ja"] == "黄昏の鍵"
-    old = _tm(tmp_path, "old.json", {"1": "晨昏之钥"})
-    segs = from_textmap_diff(chs, old, en, ja)
-    assert {s.id for s in segs} == {"2", "3", "4"} and segs[0].refs.get("en")
 
 
 def test_chrf():
@@ -68,15 +43,15 @@ def test_chrf():
 def test_pipeline_mock_end_to_end(tmp_path):
     cfg = load_config(ROOT / "config/default.yaml")
     cfg["cache_dir"] = str(tmp_path / "cache")
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     segs = load_jsonl(ROOT / "examples/sample_scene.jsonl")
     summary = asyncio.run(Pipeline(cfg, kb, "mock").run(segs, tmp_path / "run"))
-    assert summary["segments"] == 12 and summary["deduped"] == 1
+    assert summary["segments"] == 12 and summary["deduped"] == 0  # B3 默认不对白去重
     assert summary["editor_fixed_lines"] > 0  # 注入的术语错误被 QA 捕获并修订
     rows = load_rows(tmp_path / "run/translations.jsonl")
     assert all(r["en"] and r["ja"] for r in rows)
     assert all("⟦" not in r["en"] + r["ja"] for r in rows)  # 占位符已还原
-    kb2 = KnowledgeBase.load(KB_DIR, [tmp_path / "run/glossary_run.yaml"])
+    kb2 = KnowledgeBase.load(ROOT / "tests/fixtures/kb", [tmp_path / "run/glossary_run.yaml"])
     rep = asyncio.run(evaluate(rows, kb2, ["en", "ja"], build_ctx(cfg, kb2, "mock")))
     assert rep["en"]["terminology"]["accuracy"] == 1.0
     assert rep["ja"]["terminology"]["accuracy"] == 1.0
@@ -101,9 +76,9 @@ def test_ja_untranslated_rules():
     kb = KnowledgeBase()
     errs = lambda src, out: [(e.severity, e.span) for e in check_segment("1", src, out, "ja", kb)]  # noqa: E731
     assert ("major", "对吧") in errs("要跃迁了，对吧？", "跳躍するのね、对吧？")
-    assert errs("小明，该出发了。", "小明，该出发了。")[0][0] == "critical"
-    assert errs("城门被攻破后我们失去了联络", "城門被攻破後我們失去了聯絡")  # 无假名、长串汉字
-    assert errs("小明，该出发了。", "小明、出発の時間だ。") == []
+    assert errs("丹恒，该起床了。", "丹恒，该起床了。")[0][0] == "critical"
+    assert errs("车厢被击中后你失去了意识", "車両被撃中後你失去了意識")  # 无假名、长串汉字
+    assert errs("丹恒，该起床了。", "丹恒、起きる時間だ。") == []
     assert errs("「勇气，荣耀，理智，坚韧，牺牲」……", "「勇気、栄光、理性、堅忍、犠牲」……") == []
     assert errs("人工呼吸？", "人工呼吸？") == [] and errs("三十。", "三十。") == []  # 日语里本来就对
 
@@ -120,7 +95,7 @@ def test_translator_split_on_bad_json():
         def __init__(self):
             self.ctx = SimpleNamespace(stats=Stats())
 
-        async def _run_block(self, chunk, prot, brief, prev):
+        async def _run_block(self, chunk, prot, brief, prev, temperature=0.2, extra_note=""):
             calls.append(len(chunk))
             if len(chunk) > 2:
                 raise ValueError("unparseable JSON")
@@ -167,7 +142,7 @@ def test_release_gate_and_raw_markup():
     from omt.qa.release import release_check
     rows = [
         {"id": "a", "zh": "欢迎，{NICKNAME}。", "en": "Welcome, {NICKNAME}.", "ja": "ようこそ、{NICKNAME}。"},
-        {"id": "b", "zh": "都说了我是个好男孩/好女孩。", "en": "I told you I'm nice.",
+        {"id": "b", "zh": "都说了我是个暖男/暖女。", "en": "I told you I'm nice.",
          "ja": "{M#俺は優しい男だ。}{F#私は優しい女だ。}"},  # 原文没有的性别分支
         {"id": "c", "zh": "<color=#ffffff>火种</color>", "en": "Coreflame", "ja": ""},  # EN 丢标签、JA 空
         {"id": "d", "zh": "好。", "en": "OK ⟦P1⟧", "ja": "うん。"},  # 还原失败残留
@@ -179,7 +154,7 @@ def test_release_gate_and_raw_markup():
     ok = release_check(rows[:1], ["en", "ja"])
     assert ok["release_ready"]
     # 流水线内：模型在保护后的文本里写原始标签，也要被占位符校验抓到（→ critical → 触发修订）
-    p = protect("都说了我是个好男孩/好女孩。")
+    p = protect("都说了我是个暖男/暖女。")
     assert validate(p, "{M#俺は優しい男だ。}{F#私は優しい女だ。}")
 
 
@@ -195,8 +170,8 @@ def test_gender_branch_policy():
     g = release_check(rows, ["en", "ja"])
     assert g["en"]["release_ready"] and g["ja"]["markup_mismatch"] == 1
     assert g["ja"]["examples"]["markup_mismatch"][0]["id"] == "x"
-    assert gender_allowed("她/他", None) and not gender_allowed("好男孩/好女孩", "某人")
-    assert gender_allowed("都说了我是个好男孩/好女孩。", None, "option")  # 选项 = 开拓者
+    assert gender_allowed("她/他", None) and not gender_allowed("暖男/暖女", "丹恒")
+    assert gender_allowed("都说了我是个暖男/暖女。", None, "option")  # 选项 = 开拓者
     assert merge_identical_gender("{M#準備OK！}{F#準備OK！}") == "準備OK！"
     assert merge_identical_gender("{M#だ}{F#よ}") == "{M#だ}{F#よ}"
     # 流水线：两支相同 → 不算问题，restore 时合并；开拓者的不同两支 → 放行；别人的 → critical
@@ -209,7 +184,7 @@ def test_gender_branch_policy():
 
 
 def test_better_prefers_fewer_hard_errors():
-    from omt.pipeline import better
+    from omt.revise import better
     from omt.qa.mqm import MQMError
     E = lambda sev: MQMError("1", "en", "accuracy/mistranslation", sev)  # noqa: E731
     six_major, one_critical = [E("major")] * 6, [E("critical")]
@@ -225,7 +200,7 @@ def _mock_run(tmp_path, segs=None, sets=(), patch_review=None, monkeypatch=None)
     if patch_review is not None:
         import omt.pipeline as pl
         monkeypatch.setattr(pl, "ReviewerAgent", patch_review)
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     segs = segs or load_jsonl(ROOT / "examples/sample_scene.jsonl")
     return asyncio.run(Pipeline(cfg, kb, "mock").run(segs, tmp_path / "run"))
 
@@ -263,8 +238,11 @@ def test_dedup_keeps_speaker(tmp_path):
     from omt.data import Segment
     segs = [Segment(id=f"x{i}", text="好。", scene_id="s", order=i, speaker=sp, kind="dialogue")
             for i, sp in enumerate(["白厄", "缇宝", "白厄"])]
-    s = _mock_run(tmp_path, segs=segs)
-    assert s["deduped"] == 1 and s["unique_translated"] == 2
+    # B3 默认对白不去重；显式开启 dedup_dialogue=true 时按 (text, speaker) 去重
+    s0 = _mock_run(tmp_path, segs=segs)
+    assert s0["deduped"] == 0 and s0["unique_translated"] == 3
+    s1 = _mock_run(tmp_path, segs=segs, sets=["pipeline.dedup_dialogue=true"])
+    assert s1["deduped"] == 1 and s1["unique_translated"] == 2
 
 
 def test_sample_scenes_deterministic():
@@ -311,8 +289,8 @@ def test_compare_tags_and_evaluated_ids(tmp_path):
     assert flag_agreement([err("a0")], [err("a0")], {"a0", "a1"}, "en")["kappa"] == 1.0
 
 
+@pytest.mark.skip(reason="scripts/ 与 scrape/ 不随公开版提供")
 def test_annotator_update_and_ids(tmp_path):
-    _need("scripts/annotate.py")
     """标注服务器：只改标注字段、校验类别和严重度、原子写回；eval --ids 读 jsonl 或纯 id 列表。"""
     import importlib.util
     import json
@@ -337,8 +315,8 @@ def test_annotator_update_and_ids(tmp_path):
     assert read_ids(str(tmp_path / "ids.txt")) == {"a", "b"} and read_ids(str(p)) == {"1"}
 
 
+@pytest.mark.skip(reason="scripts/ 与 scrape/ 不随公开版提供")
 def test_align_official_refs():
-    _need("scripts/align_official.py")
     """官方台词对齐：标准化后精确匹配；同句多译用场景里已确定的语音前缀消歧；消不掉标 ambiguous。"""
     import importlib.util
     spec = importlib.util.spec_from_file_location("al", Path(__file__).resolve().parents[1] / "scripts/align_official.py")
@@ -366,8 +344,8 @@ def test_align_official_refs():
         al.check_languages([{"zh": "好的。", "en": "好的。", "ja": "好的。"}] * 3)
 
 
+@pytest.mark.skip(reason="scripts/ 与 scrape/ 不随公开版提供")
 def test_fandom_en_parse():
-    _need("scripts/fetch_fandom_en.py")
     """Fandom 对白行：语音编号 → 游戏文件名键；模板里的专名要保留（曾被整段删掉，导致专名核对全错）。"""
     import importlib.util
     spec = importlib.util.spec_from_file_location("fe", Path(__file__).resolve().parents[1] / "scripts/fetch_fandom_en.py")
@@ -444,8 +422,8 @@ def test_cache_keeps_original_cost(tmp_path):
     assert tagged._key(req) != c._key(req)
 
 
+@pytest.mark.skip(reason="scripts/ 与 scrape/ 不随公开版提供")
 def test_unknown_speaker_parse():
-    pytest.importorskip("omt.scrape", reason="抓取模块不随公开版提供")
     from omt.scrape.miyoushe import _SPEAKER
     m = _SPEAKER.match("？？？：欢迎来到奥赫玛。")
     assert m and m.group(1) == "？？？" and m.group(2) == "欢迎来到奥赫玛。"
@@ -457,7 +435,7 @@ def test_unknown_speaker_parse():
 
 def test_ja_residue_and_speaker_prefix_rules():
     from omt.qa.checks import check_segment
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     cats = lambda zh, out, lang="ja", spk=None: [(e.category, e.span) for e in check_segment("x", zh, out, lang, kb, None, spk)]  # noqa: E731
     assert ("accuracy/untranslated", "意思是") in cats("他的意思是可以。", "彼の意思是、大丈夫だ。")   # 日文也用的字组成的中文词
     assert any(c == "accuracy/untranslated" for c, _ in cats("那之后呢？", "それ以后は？"))
@@ -484,7 +462,7 @@ def test_fix_run_mock(tmp_path):
     from omt.fix import fix_run
     cfg = load_config(ROOT / "config/default.yaml")
     cfg["cache_dir"] = str(tmp_path / "cache")
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     run = tmp_path / "run"
     asyncio.run(Pipeline(cfg, kb, "mock").run(load_jsonl(ROOT / "examples/sample_scene.jsonl"), run))
     rows = load_rows(run / "translations.jsonl")
@@ -500,7 +478,7 @@ def test_fix_run_mock(tmp_path):
 def test_rule_false_positive_guards():
     from omt.qa.checks import _first_persons
     assert _first_persons("旧王オレイポンは") == [] and _first_persons("オレが行く") == ["オレ"]
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     assert not [t for t in kb.lookup("危机自可迎刃而解") if t.zh == "刃"]
 
 

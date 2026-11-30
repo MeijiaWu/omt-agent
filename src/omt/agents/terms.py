@@ -24,14 +24,14 @@ from ..markup import color_spans, plain
 from .base import Agent
 
 EXTRACT_SYSTEM = """You extract proper nouns and setting-specific terms from Chinese game text
-(Honkai: Star Rail, Amphoreus arc: Greco-Roman flavored world with Titans, Chrysos Heirs, Coreflames).
+({project_comma}: {setting_summary}).
 Return only names/terms a translator must keep consistent (people, places, Titans, factions, items, titles, coined concepts).
-Skip ordinary words. Output JSON: {"terms": ["...", "..."]}"""
+Skip ordinary words. Output JSON: {{"terms": ["...", "..."]}}"""
 
-RESOLVE_SYSTEM = """You are the terminology lead for the English and Japanese localization of Honkai: Star Rail's Amphoreus arc.
+RESOLVE_SYSTEM = """You are the terminology lead for the English and Japanese localization of {project_poss}.
 For each Chinese term, decide ONE English and ONE Japanese rendering that will be used everywhere.
 Principles:
-- Follow the naming style of the existing glossary shown (Amphoreus names are Greek/Latin-flavored in English, katakana in Japanese for names; kanji for concepts where natural).
+- Follow the naming style of the existing glossary shown ({naming_style}).
 - Japanese is translated from Chinese directly, not via English.
 - Names of Titans/places/people: transliterate in the established style; concepts/titles: translate meaningfully.
 - Keep it short and natural for UI and dialogue boxes.
@@ -40,7 +40,7 @@ Candidates come from quotes/highlights, so some are NOT terms: interjections (�
 or whole phrases/sentences. Return those with "skip": true so translators handle them freely in context.
 If a candidate is a real term but is also an everyday word in other contexts (e.g. 记忆 = Remembrance vs. memory), set "strict": false.
 Names inside a candidate that already appear in the glossary (e.g. 阿格莱雅 in 阿格莱雅的贵客) must use the glossary rendering.
-Output JSON: {"terms": [{"zh": "...", "en": "...", "ja": "...", "type": "person|place|titan|concept|item|title|other", "strict": true, "skip": false, "rationale": "<=15 words"}]}"""
+Output JSON: {{"terms": [{{"zh": "...", "en": "...", "ja": "...", "type": "person|place|titan|concept|item|title|other", "strict": true, "skip": false, "rationale": "<=15 words"}}]}}"""
 
 
 # 名字类术语必须全局一致（strict）；概念/普通词类只作提示，避免把「担忧」之类强制成同一个译法
@@ -137,9 +137,10 @@ class TermAgent(Agent):
 
     async def llm_extract(self, chunks: list[list[Segment]], batch_lines: int = 120) -> set[str]:
         lines = [plain(s.text) for ch in chunks for s in ch]
+        sys_p = EXTRACT_SYSTEM.format(**self.project_vars())
         found: set[str] = set()
         for i in range(0, len(lines), batch_lines):
-            out = await self.ask(EXTRACT_SYSTEM, "\n".join(lines[i : i + batch_lines]), meta={}, max_tokens=800)
+            out = await self.ask(sys_p, "\n".join(lines[i : i + batch_lines]), meta={}, max_tokens=800)
             found |= {t for t in out.get("terms", []) if isinstance(t, str) and 2 <= len(t) <= 12}
         return found
 
@@ -169,6 +170,7 @@ class TermAgent(Agent):
         examples = [t for t in self.kb.terms.values() if t.layer == "L2" and t.en and t.ja][:25]
         ex_block = "\n".join(f"{t.zh} => EN: {t.en} | JA: {t.ja} ({t.type})" for t in examples)
 
+        sys_resolve = RESOLVE_SYSTEM.format(**self.project_vars())
         added: list[Term] = []
         batch = cfg.get("batch_size", 25)
         for i in range(0, len(todo), batch):
@@ -181,7 +183,7 @@ class TermAgent(Agent):
             user = (f"Existing glossary (style reference):\n{ex_block}\n\n"
                     f"Lore:\n{self.kb.render_lore()}\n\nTerms to decide:\n{chr(10).join(json.dumps(x, ensure_ascii=False) for x in items)}")
             try:
-                out = await self.ask(RESOLVE_SYSTEM, user, meta={"candidates": part}, max_tokens=3000)
+                out = await self.ask(sys_resolve, user, meta={"candidates": part}, max_tokens=3000)
             except Exception as e:  # noqa: BLE001 —— 术语批失败则这批交给译者自由处理
                 print(f"[terms] batch {i // batch} failed, skipped: {e}")
                 continue

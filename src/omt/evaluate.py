@@ -15,11 +15,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from .agents.review import ReviewerAgent
-from .data import Segment
+from .data import Segment, group_scenes, read_jsonl
 from .kb.store import KnowledgeBase
 from .markup import plain
 from .qa.checks import _term_present, check_segment, first_person_consistency
-from .qa.mqm import MQMError, summarize
+from .qa.mqm import MQMError, error_penalty, summarize
 
 
 def chrf(hyp: str, ref: str, n: int = 6, beta: float = 2.0) -> float:
@@ -62,8 +62,8 @@ def term_accuracy(rows: list[dict], kb: KnowledgeBase, lang: str) -> dict:
 
 
 # 决定 judge 提示词和计分的代码：改了它们，旧报告就不再同口径。
-# store.py 渲染 judge 提示词里的术语表 / 角色卡；markup.py 决定规则 QA 的占位符和性别分支判定
-_SCORING_CODE = ("agents/review.py", "qa/checks.py", "qa/mqm.py", "kb/store.py", "markup.py")
+# store.py 渲染 judge 提示词里的术语表 / 语域；markup.py + qa/release.py 决定规则 QA 的占位符和性别分支判定
+_SCORING_CODE = ("agents/review.py", "qa/checks.py", "qa/mqm.py", "qa/release.py", "kb/store.py", "markup.py")
 
 
 def eval_fingerprint(kb: KnowledgeBase, ctx=None) -> dict:
@@ -77,12 +77,12 @@ def eval_fingerprint(kb: KnowledgeBase, ctx=None) -> dict:
     return {**kb.fingerprint(), "code": code, "judge": judge}
 
 
-# 规则已报以下类别时，同一行 judge 报的同类错误标为 deduped=True，避免双重扣分
+# 规则已报以下类别时，同一行 judge 报的同类错误标为 deduped=True，避免双重扣分（A4）
 _RULE_PRIORITY_CATS = {"terminology/wrong_term", "markup", "accuracy/untranslated"}
 
 
 def dedup_errors(errs: list[MQMError]) -> tuple[int, int]:
-    """同行同类错误去重计分：原地标记被覆盖条目 deduped=True（不删除原始条目）。
+    """同行同类错误去重计分（A4）：原地标记被覆盖条目 deduped=True（不删除原始条目）。
     返回 (raw_count, active_count)。"""
     groups: dict[tuple[str, str, str], list[MQMError]] = defaultdict(list)
     for e in errs:
@@ -103,6 +103,17 @@ def dedup_errors(errs: list[MQMError]) -> tuple[int, int]:
     return len(errs), active
 
 
+def short_dialogue_consistency(rows: list[dict], lang: str, max_len: int = 12) -> dict:
+    """B3 审计报告（只报告、不计分、不强制）：同一 (说话人, 短中文原文) 在不同场景译出多种写法的情况。"""
+    groups: dict[tuple[str, str], Counter] = defaultdict(Counter)
+    for r in rows:
+        if r.get("kind") == "dialogue" and len(r.get("zh") or "") <= max_len and r.get(lang):
+            groups[(r.get("speaker") or "?", r["zh"])][r[lang]] += 1
+    inconsistent = {f"{sp}:{zh}": dict(c) for (sp, zh), c in groups.items() if len(c) > 1}
+    return {"groups_checked": len(groups), "inconsistent_count": len(inconsistent),
+            "examples": dict(list(inconsistent.items())[:10])}
+
+
 async def evaluate(rows: list[dict], kb: KnowledgeBase, langs: list[str], ctx=None, judge_chunk: int = 30) -> dict:
     report: dict = {}
     src_chars = sum(len(plain(r["zh"])) for r in rows)
@@ -110,11 +121,13 @@ async def evaluate(rows: list[dict], kb: KnowledgeBase, langs: list[str], ctx=No
         errs: list[MQMError] = []
         for r in rows:
             errs += check_segment(r["id"], r["zh"], r.get(lang, ""), lang, kb, None, r.get("speaker"), r.get("kind"))
-        if ctx is not None:  # 独立 judge
-            segs = [Segment(id=r["id"], text=r["zh"], speaker=r.get("speaker")) for r in rows]
+        rv = None
+        if ctx is not None:  # 独立 judge（按场景切块，避免跨场景拼接制造上下文噪声）
+            segs = [Segment(id=r["id"], text=r["zh"], scene_id=r.get("scene_id") or "_noscene",
+                            order=r.get("order") or 0, speaker=r.get("speaker")) for r in rows]
             rv = ReviewerAgent(ctx, lang, role="judge")
             outs = {r["id"]: r.get(lang, "") for r in rows}
-            parts = [segs[i : i + judge_chunk] for i in range(0, len(segs), judge_chunk)]
+            parts = group_scenes(segs, judge_chunk)
             judge_failed: list[str] = []
 
             async def judge(part):
@@ -134,16 +147,23 @@ async def evaluate(rows: list[dict], kb: KnowledgeBase, langs: list[str], ctx=No
         # mqm_by_origin 按各来源原始错误计分（不受跨来源去重影响，保证 --origin llm 与 judge 分析口径独立）
         by_origin = {}
         for o in ("rule", "llm"):
-            sub = [MQMError(e.seg_id, e.lang, e.category, e.severity, e.span, e.note, e.origin)
+            sub = [MQMError(e.seg_id, e.lang, e.category, e.severity, e.span, e.note, e.origin, mode=e.mode)
                    for e in errs if e.origin == o]
             by_origin[o] = summarize(sub, src_chars, len(rows))["penalty_total"]
+        # 双轨分拆（按去重后的有效 enforce 错误拆分，两轨相加严格等于 mqm["penalty_total"]）
+        by_track = {
+            "kb_rule": summarize([e for e in errs if e.origin == "rule"], src_chars, len(rows))["penalty_total"],
+            "semantic_llm": summarize([e for e in errs if e.origin == "llm"], src_chars, len(rows))["penalty_total"],
+        }
         rep = {"mqm": summarize(errs, src_chars, len(rows)), "terminology": term_accuracy(rows, kb, lang),
-               "mqm_by_origin": by_origin,
+               "mqm_by_origin": by_origin, "mqm_by_track": by_track,
+               "track_b_note": "轨道 B 仅参考 KB 裸译名表（无 note/status）与极简语域标签，仍受术语增删影响，口径指纹会自动标记",
                "errors_raw_count": raw_n, "errors_deduped_count": active_n}
         if ctx is not None:
             rep["judge_failed_segments"] = judge_failed
             # 覆盖率必须报告：judge 没评上的行只剩规则错误，会让分数偏高
             rep["judge_coverage"] = round(1 - len(judge_failed) / max(len(rows), 1), 4)
+            rep["judge_dropped_categories"] = dict(rv.dropped_cats) if rv else {}
         rep["errors"] = [e.to_dict() for e in errs]  # 逐条错误：CLI 写到 eval_errors.jsonl，供 omt compare 用
         refs = [(r.get(lang, ""), r["refs"][lang]) for r in rows if r.get("refs", {}).get(lang)]
         if refs:
@@ -151,6 +171,11 @@ async def evaluate(rows: list[dict], kb: KnowledgeBase, langs: list[str], ctx=No
             rep["chrF_n"] = len(refs)
         if lang == "ja":
             rep["ja_first_person"] = first_person_consistency(rows)
+        audit_rules = Counter(e.rule_id or e.category for e in errs if e.mode == "audit")
+        rep["audit_warnings"] = {
+            "short_dialogue_variants": short_dialogue_consistency(rows, lang),
+            **({"rule_audit": dict(audit_rules)} if audit_rules else {}),
+        }
         worst = defaultdict(float)
         for e in errs:
             if not e.deduped:
@@ -165,18 +190,17 @@ async def evaluate(rows: list[dict], kb: KnowledgeBase, langs: list[str], ctx=No
 
 def judge_agreement(gold: list[dict], errors: list[dict], lang: str, thr: float = 5.0,
                     exclude_cats: tuple[str, ...] = ()) -> dict:
-    """计算 judge 与人工标注的一致性。
+    """judge 和人工标注的一致性（人工 gold 见 scripts/make_gold.py）。
     gold 每行：{"id", "<lang>_mqm": [{"category","severity"}...]}；只统计人工标过的行。
     以「该行有没有 major 以上错误」为二分类，judge 的 precision / recall；外加类别级命中。
     exclude_cats：两边都不计的类别。人工只标「知识库没覆盖的专名」时要排除 terminology/*，
     否则 judge 对知识库专名报的错误会被算成误报（那部分由规则 QA 负责）。"""
     errors = [e for e in errors if e["category"] not in exclude_cats]
-    w = {"critical": 25.0, "major": 5.0, "minor": 1.0}
     jp = defaultdict(float)
     jcats = defaultdict(set)
     for e in errors:
         if e["lang"] == lang:
-            jp[e["seg_id"]] += w.get(e["severity"], 1.0)
+            jp[e["seg_id"]] += error_penalty(e["category"], e["severity"])
             if e["severity"] in ("major", "critical"):
                 jcats[e["seg_id"]].add(e["category"])
     tp = fp = fn = tn = cat_hit = cat_tot = 0
@@ -185,7 +209,7 @@ def judge_agreement(gold: list[dict], errors: list[dict], lang: str, thr: float 
         if ann is None:
             continue
         ann = [a for a in ann if a["category"] not in exclude_cats]
-        hp = sum(w.get(a["severity"], 1.0) for a in ann)
+        hp = sum(error_penalty(a["category"], a["severity"]) for a in ann)
         hb, jb = hp >= thr, jp.get(g["id"], 0) >= thr
         tp += hb and jb; fp += (not hb) and jb; fn += hb and not jb; tn += not (hb or jb)
         for a in ann:
@@ -253,4 +277,4 @@ def render_md(report: dict, run_summary: dict | None = None) -> str:
 
 
 def load_rows(path: str | Path) -> list[dict]:
-    return [json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()]
+    return read_jsonl(path)

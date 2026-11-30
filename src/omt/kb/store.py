@@ -13,10 +13,12 @@ L4 scene      运行时生成：场景摘要 + 翻译记忆（TM），见 agents
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import asdict
 from pathlib import Path
 
 import yaml
+from pydantic import ConfigDict, Field, StrictBool
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from .matcher import TermMatcher
 
@@ -24,7 +26,7 @@ STATUS_RANK = {"curated": 4, "mined": 3, "seed": 2, "provisional": 1}
 LAYER_RANK = {"L1": 1, "L2": 2, "run": 0}
 
 
-@dataclass
+@pydantic_dataclass(config=ConfigDict(extra="forbid"))
 class Term:
     zh: str
     en: str | None = None
@@ -34,12 +36,12 @@ class Term:
     evidence: str = ""  # 只给人看：出处、官方台词次数、核对日期、历史错误。永远不进提示词
     status: str = "seed"
     layer: str = "L1"
-    aliases_zh: list[str] = field(default_factory=list)
+    aliases_zh: list[str] = Field(default_factory=list)
     freq: int = 0  # 在待译语料中的出现次数（预扫描时填充）
-    strict: bool = True  # False = 同形普通词（如“记忆”），QA 不做硬性术语检查
+    strict: StrictBool = True  # False = 同形普通词（如“记忆”），QA 不做硬性术语检查
     # 官方也用的其他译法（简称、称呼等，如 悬锋城 → Kremnos）：规则 QA 遇到也算对；翻译仍优先用主译法
-    en_alt: list[str] = field(default_factory=list)
-    ja_alt: list[str] = field(default_factory=list)
+    en_alt: list[str] = Field(default_factory=list)
+    ja_alt: list[str] = Field(default_factory=list)
 
     def rank(self) -> tuple[int, int]:
         return STATUS_RANK.get(self.status, 0), LAYER_RANK.get(self.layer, 0)
@@ -53,22 +55,25 @@ class Term:
         return ([main] if main else []) + [a for a in getattr(self, f"{lang}_alt", []) or [] if a and a != main]
 
 
-@dataclass
+@pydantic_dataclass(config=ConfigDict(extra="forbid"))
 class Character:
     zh: str
     en: str | None = None
     ja: str | None = None
-    aliases_zh: list[str] = field(default_factory=list)
-    voice: dict[str, str] = field(default_factory=dict)  # lang -> 口吻说明
+    aliases_zh: list[str] = Field(default_factory=list)
+    voice: dict[str, str] = Field(default_factory=dict)  # lang -> 口吻说明
+    register: dict[str, str] = Field(default_factory=dict)  # lang -> 纯语域短标签（双轨审计轨道 B 专用，不含一人称/口癖/原句）
     note: str = ""
     status: str = "seed"  # curated = 已按官方核对
     ja_first_person: str | None = None  # 已核实的日语一人称；规则 QA 据此检查（"要確認"/None = 不检查）
     ja_addresses_trailblazer: str | None = None
     # 这个角色的日语里一定是错的写法（正则；先在官方台词上验证 0 误报再加）。规则 QA 命中 = character_voice major
-    ja_bad_patterns: list[str] = field(default_factory=list)
+    ja_bad_patterns: list[str] = Field(default_factory=list)
     # 机械的口癖音变，输出时确定性套用（omt/voice.py）：{し: ち}；ja_kana_keep = 不替换的词
-    ja_kana_map: dict[str, str] = field(default_factory=dict)
-    ja_kana_keep: list[str] = field(default_factory=list)
+    ja_kana_map: dict[str, str] = Field(default_factory=dict)
+    ja_kana_keep: list[str] = Field(default_factory=list)
+    en_alt: list[str] = Field(default_factory=list)
+    ja_alt: list[str] = Field(default_factory=list)
     source: str = ""
 
     def first_person(self) -> list[str]:
@@ -128,9 +133,10 @@ class KnowledgeBase:
             for c in yaml.safe_load(kb._read(f, f"L3_characters/{f.name}")) or []:
                 ch = Character(**c)
                 kb.characters[ch.zh] = ch
-                # 角色名也是术语
+                # 角色名也是术语（B6：一并透传 en_alt / ja_alt）
                 kb.add_term(Term(zh=ch.zh, en=ch.en, ja=ch.ja, type="character", layer="L2",
-                                 status=c.get("status", "seed"), aliases_zh=ch.aliases_zh))
+                                 status=c.get("status", "seed"), aliases_zh=ch.aliases_zh,
+                                 en_alt=list(ch.en_alt), ja_alt=list(ch.ja_alt)))
         for g in extra_glossaries:
             kb.load_glossary_file(g)
         return kb
@@ -224,6 +230,38 @@ class KnowledgeBase:
                 rows.append(f"{t.zh} => {tgt}{flag}{also}" + (f"  # {t.note}" if t.note else ""))
         return "\n".join(rows) if rows else "(none)"
 
+    @staticmethod
+    def render_glossary_bare(terms: list[Term], lang: str) -> str:
+        """双轨审计轨道 B（judge）专用：仅输出裸译名映射（zh => tgt / alt），不含 note 和 status。"""
+        rows = []
+        for t in terms:
+            tgt = t.target(lang)
+            if tgt:
+                alts = t.targets(lang)[1:]
+                also = f" / {' / '.join(alts)}" if alts else ""
+                rows.append(f"{t.zh} => {tgt}{also}")
+        return "\n".join(rows) if rows else "(none)"
+
+    def render_register_tags(self, speakers: list[str], lang: str) -> str:
+        """双轨审计轨道 B（judge）专用：仅输出极简语域标签，不含一人称、口癖规则和引用原句。"""
+        import re
+        rows = []
+        for sp in dict.fromkeys(s for s in speakers if s):
+            c = self.persona(sp)
+            if not c:
+                continue
+            tag = (c.register or {}).get(lang, "").strip()
+            if not tag:
+                # 兜底：清洗 voice，去掉「…」/（…）及含一人称/口癖/要確認的分句
+                raw = (c.voice or {}).get(lang, "")
+                raw = re.sub(r"[「『][^」』]*[」』]|（[^）]*）|\([^)]*\)", "", raw)
+                parts = [p.strip() for p in re.split(r"[。；;]", raw) if p.strip()]
+                clean = [p for p in parts if not any(w in p for w in ("一人称", "二人称", "口癖", "舌足らず", "要確認", "語尾", "→"))]
+                tag = clean[0][:40] if clean else ""
+            if tag:
+                rows.append(f"- {sp} ({getattr(c, lang) or sp}): {tag}")
+        return "\n".join(rows) if rows else "(no register info)"
+
     def render_personas(self, speakers: list[str], lang: str) -> str:
         rows = []
         for sp in dict.fromkeys(s for s in speakers if s):
@@ -242,7 +280,7 @@ class KnowledgeBase:
         """写出本次运行决策/补全的术语，供人工复核后升级为 curated。"""
         pool = terms if terms is not None else [t for t in self.terms.values() if t.status in statuses]
         # 注意不能写成 v not in (None, "", [], 0)：False == 0，会把 strict: false 丢掉，读回来就变成 strict
-        rows = [{k: v for k, v in t.__dict__.items()
+        rows = [{k: v for k, v in asdict(t).items()
                  if v is not None and v != "" and v != [] and not (k == "freq" and v == 0)} for t in pool]
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(yaml.safe_dump({"terms": rows}, allow_unicode=True, sort_keys=False), encoding="utf-8")

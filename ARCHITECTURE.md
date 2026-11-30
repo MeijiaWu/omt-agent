@@ -10,7 +10,7 @@
 flowchart TB
     subgraph S1["① 全局阶段（单次执行）"]
         direction LR
-        A1["输入语料 JSONL<br/>id / scene / speaker"] --> A2["去重 & 按场景分块<br/>≤ 40 行/块"] --> A3["TermAgent<br/>全局新词预解析"] --> A4["冻结术语表<br/>glossary_run.yaml"]
+        A1["输入语料 JSONL<br/>id / scene / speaker"] --> A2["非对白去重 & 按场景分块<br/>≤ 40 行 & ≤ 1800 字/块"] --> A3["TermAgent<br/>全局新词预解析"] --> A4["冻结术语表<br/>glossary_run.yaml"]
     end
 
     subgraph S2["② 场景并行阶段（场景间 asyncio 并行 / 场景内按块顺序）"]
@@ -44,12 +44,12 @@ flowchart TB
 | 角色 / 模块 | 位置 | 执行时机 | 输入 | 输出 |
 |---|---|---|---|---|
 | **TermAgent** | `agents/terms.py` | 全局一次（翻译前） | 候选新词及上下文、现有术语示例、设定摘要 | EN/JA 译名、`type` / `strict` / `skip` |
-| **ContextAgent** | `agents/context.py` | 每块一次 | 本块原文、上一块摘要 | 场景摘要（≤120 词）、称呼信息 |
-| **TranslatorAgent** | `agents/translator.py` | 每块每语言一次 | 保护态原文、本块命中术语、角色卡、L0 规则、摘要、前 3 行译文 | 逐行译文 |
-| **规则 QA** | `qa/checks.py` | 翻译后及每轮修订后 | 原文、译文、KB | 确定性 MQM 错误列表 |
-| **ReviewerAgent** | `agents/review.py` | 每块每语言一次（可抽样） | 原文、译文、术语表、角色卡 | MQM 错误列表（类别、严重度、片段、说明） |
-| **EditorAgent** | `agents/review.py` | 单行罚分 ≥ 阈值时 | 待修原文与译文、错误列表、L0 规则、术语、角色卡、前 3 行译文 | 候选修订译文 |
-| **Judge** | `evaluate.py` | `omt eval --judge` | 最终译文、原文、术语表、角色卡 | 评测用 MQM 标注 |
+| **ContextAgent** | `agents/context.py` | 每块一次 | 本块原文、上一块摘要、设定摘要 | 场景摘要（≤120 词，英文） |
+| **TranslatorAgent** | `agents/translator.py` | 每块每语言一次 | 保护态原文、本块命中术语、角色卡、L0 规则、摘要、前 3 行译文 | 逐行保护态译文 |
+| **规则 QA** | `qa/checks.py` | 翻译后及每轮修订后 | 原文、保护态+最终态译文、KB | 确定性 MQM 错误列表（轨道 A） |
+| **ReviewerAgent** | `agents/review.py` | 每块每语言一次（可抽样） | 原文、最终态译文、裸译名表、纯语域标签 | 语义 MQM 错误列表（轨道 B，8 类） |
+| **EditorAgent** | `agents/review.py` | 单行罚分 ≥ 阈值时 | 保护态原文与译文、错误列表、L0 规则、术语、角色卡、场景摘要、前 3 行译文 | 候选修订译文 |
+| **Judge** | `evaluate.py` | `omt eval --judge` | 原文、最终态译文、裸译名表、纯语域标签 | 评测用语义 MQM 标注（轨道 B，8 类） |
 
 ---
 
@@ -82,28 +82,30 @@ flowchart TB
 - **角色口吻与前缀**：对 `status: curated` 角色卡检查日语一人称、复数自称（`我々/我ら`）及 `ja_bad_patterns`；检查原文不含、译文开头新增的 `角色名:` 前缀。
 - **口癖后处理**：`voice.py` 在输出阶段对非标记文本确定性应用角色卡定义的 `ja_kana_map` 与 `ja_kana_keep`。
 
-### 2.5 修订与复核闭环（`pipeline.py`、`agents/review.py`、`fix.py`）
-- 合并规则 QA 与 Reviewer 错误，单行罚分 ≥ `edit_threshold`（默认 5）触发 Editor，最多执行 `max_edit_rounds`（默认 2）轮。
+### 2.5 修订与复核闭环（`revise.py`、`pipeline.py`、`agents/review.py`、`fix.py`）
+- `pipeline.py` 与 `fix.py` 共用 `revise.py` 统一修订引擎：合并规则 QA（`enforce`）与 Reviewer 错误，单行罚分 ≥ `edit_threshold`（默认 5）触发 Editor，最多执行 `max_edit_rounds`（默认 2）轮。
 - 候选修订先经规则 QA 与 Reviewer（仅看修改行）复核，执行分层采纳：
   1. 规则硬错误减少且未引入新规则错误；
   2. 总罚分严格下降且未增加 `critical` 数量；
   3. 独立打分打平时，通过交换 A/B 顺序的两次成对比较决定，仅在两次均选候选时采纳；否则回滚旧稿。
-- 修订结束后，仍存在 `accuracy/untranslated` 的行触发逐行重译兜底（使用相同采纳规则）。
+- 修订结束后，仍存在 `accuracy/untranslated` 的行触发逐行重译兜底（最多 2 轮升温 `0.5 → 0.7` + 负面约束禁用残留中文，使用相同采纳规则）。
 - `omt fix`（`fix.py`）基于已有运行结果和 `eval_errors` 执行离线定点修订，并同步去重组副本。
 
 ---
 
 ## 3. 运行时与评测体系
 
-### 3.1 运行时设施（`llm/base.py`、`llm/backends.py`、`pipeline.py`）
-- **后端与路由**：支持 `openai_compat`、`anthropic`、`mock` 三种后端；通过配置 `roles:` 将各角色映射到指定后端，每个后端维护独立并发信号量与重试逻辑。
-- **分块与容错**：场景间 `asyncio` 并发，同场景内顺序传递摘要和前 3 行译文；输出 JSON 解析失败或截断时，翻译块自动对半拆分递归重试；单块失败记录至 `run_log.json` 的 `failed_chunks`，不中断全局运行。
-- **磁盘缓存**：缓存键为 `sha256(name, model, system, user, temperature[, cache_tag])`，空响应和非法 JSON 不写入缓存。缓存条目保留首次调用的 token 与耗时，日志同时输出实际消耗与等价消耗（`equiv_tokens`、`equiv_llm_seconds`）。
+### 3.1 运行时设施（`llm/base.py`、`llm/backends.py`、`pipeline.py`、`config.py`）
+- **后端与合规**：默认 `data_policy: local_only` 拦截非本机/内网后端；支持 `openai_compat`、`anthropic`（需显式 `allow_external`）、`mock` 三种后端；所有外部配置、KB 与输入 JSONL 在启动期经 Pydantic v2（`extra="forbid"`）强校验。
+- **分块与容错**：场景间 `asyncio` 并发，同场景内按 `chunk_lines=40` 与 `chunk_chars=1800` 双上限切块，并按 `n_ctx_per_slot` 动态钳制 `max_tokens`；输出 JSON 解析失败或截断时自动对半拆分递归重试；单块失败记录至 `run_log.json` 的 `failed_chunks`，不中断全局运行。
+- **磁盘缓存**：缓存键为 `sha256(name, model, system, user, temperature[, cache_tag])`，采用 `.tmp → os.replace` 原子写入；空响应与非法 JSON 不入缓存（自动 `evict`），读到损坏缓存文件自动删除重建。日志记录 `git_commit`、实际消耗与等价消耗（`equiv_tokens`、`equiv_llm_seconds`）。
 
-### 3.2 评测与比较（`evaluate.py`、`compare.py`、`qa/mqm.py`）
-- **MQM 计分**：维度包含通用 MQM 类别以及 `markup`、`character_voice`，权重为 `critical=25 / major=5 / minor=1 / punctuation=0.1`；报告输出每百源字符罚分、0–100 分、术语准确率、日语一人称一致性、Judge 覆盖率及规则/Judge 分项罚分。
-- **错误去重与指纹**：规则 QA 与 Judge 对同一行同类别的报错在计总分时去重（原始记录仍保留在 `eval_errors.jsonl`）。评测报告记录 `_eval_fingerprint`（KB 哈希、计分代码哈希、Judge 模型信息），`omt compare` 默认要求两边指纹一致。
-- **配对检验**：`omt compare` 按整场景执行配对 bootstrap，输出差值、95% 置信区间、`P(B 更差)` 及运行间噪声标注；两份不同 Judge 评同一份译文时，额外计算行级 Cohen's κ。
+### 3.2 评测与双轨审计（`evaluate.py`、`compare.py`、`qa/checks.py`、`qa/mqm.py`）
+- **双轨解耦**：
+  - **轨道 A（确定性规则，`RULES` 17 条）**：硬不变量（空译文、占位符/标签损坏、整句残留）与显式约束（`strict` 术语、curated 一人称、禁用口癖）走 `enforce`；软术语偏离与长度比启发式走 `audit`（只记录警告，不扣正式 MQM）。
+  - **轨道 B（LLM 语义审校，`JUDGE_CATS` 8 类）**：流水线内 `review` 与独立 `judge` 统一口径，仅接收原文、最终态译文、裸译名表与纯语域标签；越界类别在 `normalize()` 前直接丢弃并计入 `dropped_cats`。流水线内 `role="review"` 额外对 `major accuracy/mistranslation` 做立场反转复核（`critical` 直通、独立 `judge` 不触发）。
+- **MQM 计分与去重**：统一由 `mqm.py:error_penalty` 计算（`critical=25 / major=5 / minor=1 / punctuation=0.1`），输出 `mqm_by_track: {kb_rule, semantic_llm}`；同行同类规则错与 LLM 错按规则优先去重（原始记录仍保留在 `eval_errors.jsonl`）。
+- **同口径指纹与三级验证**：报告记录 `_eval_fingerprint`（KB 哈希、6 个计分核心模块哈希、Judge 后端指纹），`omt compare` 默认拒绝跨口径比较并按整场景做配对 bootstrap；验证遵循 **L1 离线确定性门禁 → L2 留出集真机验证 → L3 全量交付验收**（详见 [`docs/PRINCIPLES.md`](docs/PRINCIPLES.md)）。
 
 ---
 
@@ -112,6 +114,10 @@ flowchart TB
 ### 4.1 全量基线运行规模
 - 语料：5511 行（约 11.6 万中文字符）；翻译模型：本地 Qwen3.8-27B Q4_K_M（单张 RTX 4090，4 并发槽）；离线独立 Judge：Gemma 4 31B QAT（另保留同源 Qwen 对照）。
 - 翻译耗时：76–100 分钟（~0.9 行/秒，并发槽利用率 ~92%），约 2.9M token（输入 2.36M / 输出 0.57M）；含双 Judge 与 `omt fix` 的完整流程约 5M token。
+- **v3 vs 上一代同口径 3×3 对照（`kb12` / `gemma_kb12`，详见 [`runs/baseline/SUMMARY_kb12.md`](runs/baseline/SUMMARY_kb12.md)）**：
+  - 独立黑盒 Gemma：上一代 EN **99.83** / JA **99.30**（罚分/百字 `0.175` / `0.702`）vs v3 EN **99.82** / JA **99.33**（`0.186` / `0.672`），JA 规则罚分从 `35–40` 降至 `15–30`；
+  - 同源 Qwen：上一代 EN **99.99** / JA **99.84** vs v3 EN **99.98** / JA **99.87**；
+  - 质量均值处于同一平台期（差值在运行间噪声内），v3 核心收益为工程完备性、口径可信度与可维护性。
 
 ### 4.2 消融实验（17 场景、501 行，同源 Judge）
 
@@ -127,13 +133,10 @@ flowchart TB
 
 ---
 
-## 5. 已知问题
+## 5. 已知局限
 
-1. 原始态、保护态、口癖音变态之间未做显式类型区分，各环节对文本形态的假设存在偏差。
-2. 去重在分块之前执行，约 9.4% 的重复短句从所属对话块上下文中被抽离。
-3. 全本地模式下，单卡显存限制导致流水线内实时调用的 Reviewer 与译者共用同一模型（离线 `omt eval` 阶段的 Judge 可切换独立模型，如 Gemma 4 31B）。
-4. `ContextAgent` 输出的 `addressing` 字段未被下游使用；块间摘要传递使同一场景内保持串行依赖。
-5. `src/omt/fix.py` 与 `src/omt/pipeline.py` 的修订流程目前为两套独立实现。
+1. 全本地单卡模式下，显存限制导致流水线内实时调用的 `Reviewer` 与译者共用同一模型（离线 `omt eval` 阶段的 `Judge` 可切换异构模型，如 Gemma 4 31B）。
+2. 块间摘要传递使同一场景内保持串行依赖（多场景之间并行）。
 
 ---
 
@@ -141,16 +144,18 @@ flowchart TB
 
 ```
 src/omt/
-├── cli.py              # CLI 入口（mine / prepare / translate / eval / fix / compare / check）
-├── pipeline.py         # 主编排器（去重、分块、术语阶段、场景并行、修订闭环）
+├── cli.py              # CLI 入口（translate / eval / fix / compare / check）
+├── config.py           # Pydantic v2 外部配置边界校验与 ProjectConfig 参数化
+├── pipeline.py         # 主编排器（非对白去重、双上限分块、术语阶段、场景并行）
+├── revise.py           # 统一修订引擎（pipeline 与 omt fix 共用：分层采纳/回滚/退火重翻）
 ├── fix.py              # 离线定点修订（omt fix）
-├── data.py             # Segment 模型、差分加载、按场景分块与抽样
-├── markup.py           # 占位符与标签保护、校验、还原
-├── voice.py            # 角色口癖确定性后处理
-├── evaluate.py         # Judge 调用、MQM 汇总、术语准确率、chrF、口径指纹
+├── data.py             # Segment 模型（extra="forbid"）、JSONL 读写、按场景分块与抽样
+├── markup.py           # 两态契约（ProtectedText / FinalText）、占位符保护/校验/还原
+├── voice.py            # 角色口癖确定性后处理（自动保护标记与 strict 术语）
+├── evaluate.py         # 双轨汇总、Judge 调用、术语准确率、chrF、口径指纹
 ├── compare.py          # 按场景配对 bootstrap、行级一致性与运行间噪声检查
 ├── agents/             # base / terms / context / translator / review（Reviewer + Editor）
-├── kb/                 # store（分层加载与合并）/ matcher（最长匹配）/ miner / relations
-├── llm/                # base（缓存、限流、重试、等价成本）/ backends（openai_compat / anthropic / mock）
-└── qa/                 # checks（确定性规则 QA）/ mqm（计分）/ release（发布门禁）
+├── kb/                 # store（分层加载、Pydantic 边界校验、裸表/语域渲染）/ matcher
+├── llm/                # base（原子缓存、损坏自愈、限流重试）/ backends（openai_compat / anthropic / mock）
+└── qa/                 # checks（RULES 17 条规则）/ mqm（唯一罚分公式）/ release（发布门禁）
 ```

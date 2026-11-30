@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
+import subprocess
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 
@@ -26,26 +29,70 @@ from .agents.context import ContextAgent
 from .agents.review import EditorAgent, ReviewerAgent
 from .agents.terms import TermAgent
 from .agents.translator import TranslatorAgent
+from .config import validate_config
 from .data import Segment, dump_jsonl, group_scenes
 from .kb.store import KnowledgeBase
 from .llm.backends import build_client
 from .llm.base import EmptyResponse, Stats
-from .voice import apply_voice
-from .markup import protect, restore
-from .qa.checks import check_segment
+from .markup import FinalText, ProtectedText, finalize_text, protect
+from .qa.checks import check_protected_and_final
 from .qa.release import release_check
+from .revise import revise_group
 
 ROLES = ("context", "terms", "translate", "review", "edit", "judge")
 
 
 def load_config(path: str | Path) -> dict:
-    return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return validate_config(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
+
+
+def _is_local_url(url: str) -> bool:
+    """只认本机 / 回环 / 私网地址；按解析后的主机名判断，不做子串匹配（防止 localhost.example.com 混过去）。"""
+    host = urlparse(url or "").hostname
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
+def check_data_policy(cfg: dict, names: set[str]) -> None:
+    """游戏原文不能外发：data_policy 默认 local_only，只检查这次真正要用到的后端（配置里的示例后端不受影响）。
+    确需外发时，在配置里显式写 data_policy: allow_external。"""
+    policy = cfg.get("data_policy", "local_only")
+    if policy == "allow_external":
+        return
+    if policy != "local_only":
+        raise ValueError(f"未知的 data_policy: {policy!r}（只支持 local_only / allow_external）")
+    for name in sorted(names):
+        b = cfg["backends"][name]
+        kind = b.get("type")
+        if kind == "mock" or (kind == "openai_compat" and _is_local_url(b.get("base_url", ""))):
+            continue
+        raise RuntimeError(f"data_policy=local_only：后端 {name}（type={kind}, base_url={b.get('base_url')}）"
+                           "不在本机或内网，游戏原文不能发给外部服务。确需外发请在配置里显式写 data_policy: allow_external")
+
+
+def _git_rev() -> str | None:
+    """记录当前代码 commit（及 dirty 标记）写入 run_log 便于追溯；非 git 目录返回 None。"""
+    try:
+        sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
+        return f"{sha}-dirty" if dirty else sha
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def build_ctx(cfg: dict, kb: KnowledgeBase, override_backend: str | None = None) -> Ctx:
     cache = cfg.get("cache_dir")
     built = {}
     clients = {}
+    names = {override_backend or cfg["roles"].get(role) or cfg["roles"]["translate"] for role in ROLES}
+    check_data_policy(cfg, names)
     for role in ROLES:
         name = override_backend or cfg["roles"].get(role) or cfg["roles"]["translate"]
         if name not in built:
@@ -54,118 +101,14 @@ def build_ctx(cfg: dict, kb: KnowledgeBase, override_backend: str | None = None)
     return Ctx(kb=kb, clients=clients, stats=Stats(), cfg=cfg)
 
 
-def _pen(errs) -> float:
-    return sum(e.penalty for e in errs)
-
-
-def _hard(errs) -> int:
-    """硬错误：critical（占位符损坏、空译文、整句照抄……）。和普通罚分分开比较：
-    6 个 major（30 分）换成 1 个 critical（25 分）总分变低，但字符串可能没法用。"""
-    return sum(1 for e in errs if e.severity == "critical")
-
-
-def better(new, old) -> bool:
-    """修订/重译的采用规则：先比硬错误数，再比罚分；必须严格变好，否则保留旧译文（回滚）。"""
-    if _hard(new) != _hard(old):
-        return _hard(new) < _hard(old)
-    return _pen(new) < _pen(old)
-
-
-# 规则可直接判定的目标类别
-_RULE_TARGET_CATS = {"terminology/wrong_term", "accuracy/untranslated", "character_voice", "accuracy/addition", "markup"}
-
-
-def _rule_serious(errs) -> Counter:
-    return Counter((e.category, e.span) for e in errs if e.origin == "rule" and e.severity in ("major", "critical"))
-
-
-def _rule_targets(errs) -> Counter:
-    return Counter((e.category, e.span) for e in errs
-                   if e.origin == "rule" and e.category in _RULE_TARGET_CATS and e.severity in ("major", "critical"))
-
-
-def _llm_crit_mistrans(errs) -> int:
-    return sum(1 for e in errs if e.origin == "llm" and e.severity == "critical"
-               and e.category in ("accuracy/mistranslation", "accuracy/omission"))
-
-
-async def decide_accept(seg: Segment, old_text: str, new_text: str, old_errs: list, new_errs: list,
-                        hint_errs: list, reviewer: ReviewerAgent | None = None) -> tuple[bool, str, dict | None]:
-    """分层采纳函数（pipeline 与 omt fix 共用）。返回 (accepted, path_or_reason, pair_detail)。
-    ① 硬约束：按 (category, span) 集合校验，不能新增任何 major 以上规则错误或 critical。
-    ② 规则能判定的目标：修掉至少一个规则错误且未新增规则错误 → 直接采纳；
-       仅当同一 Reviewer 在候选上报了旧稿没有的新增 critical 误译/漏译时，转第 ③ 步成对比较。
-    ③ 只有 judge/LLM 报的语义目标：同一 Reviewer 分别独立打分，严格变好即采纳；
-       打平时做双向成对比较（交换顺序两次都选候选才采纳）。
-    """
-    # ① 硬约束：不可新增 major/critical 规则错，且不可新增规则 critical
-    if (_rule_serious(new_errs) - _rule_serious(old_errs)):
-        return False, "rule_regression", None
-    if sum(1 for e in new_errs if e.origin == "rule" and e.severity == "critical") > \
-       sum(1 for e in old_errs if e.origin == "rule" and e.severity == "critical"):
-        return False, "rule_regression", None
-
-    # ② 规则目标：去掉至少一个规则错误
-    old_rt, new_rt = _rule_targets(old_errs), _rule_targets(new_errs)
-    if old_rt - new_rt:
-        if _llm_crit_mistrans(new_errs) > _llm_crit_mistrans(old_errs):
-            if reviewer is None:
-                return False, "worse", None
-            try:
-                wins, detail = await reviewer.compare_pair(seg, old_text, new_text, hint_errs)
-            except Exception:  # noqa: BLE001
-                return False, "pair_failed", None
-            return (True, "rule_tiebreak_accept", detail) if wins else (False, "rule_tiebreak_reject", detail)
-        return True, "rule_accept", None
-
-    # ③ 语义目标：先比独立打分，打平时做双向成对比较
-    if better(new_errs, old_errs):
-        return True, "score_better", None
-    if better(old_errs, new_errs):
-        return False, "worse", None
-    if reviewer is not None and hint_errs:
-        try:
-            wins, detail = await reviewer.compare_pair(seg, old_text, new_text, hint_errs)
-        except Exception:  # noqa: BLE001
-            return False, "no_gain", None
-        if wins:
-            return True, "pair_accept", detail
-        return False, "no_gain", detail
-    return False, "no_gain", None
-
-
-async def retranslate_untranslated(segs: list[Segment], outs: dict[str, str], errs: dict[str, list],
-                                   tr: TranslatorAgent, prot: dict, check, brief: str = "",
-                                   prev_fn=None) -> int:
-    """单行重翻兜底（pipeline 与 omt fix 共用）：仍有中文残留的行逐行重翻，保留非规则错误。"""
-    n = 0
-    for s in segs:
-        if not any(e.category == "accuracy/untranslated" for e in errs.get(s.id, [])):
-            continue
-        p_lines = prev_fn(s) if prev_fn else []
-        try:
-            o = (await tr.run([s], prot, brief, p_lines)).get(s.id, "")
-        except Exception:  # noqa: BLE001
-            continue
-        e2 = check(s, o)
-        old_rule = [e for e in errs[s.id] if e.origin == "rule"]
-        if o and better(e2, old_rule):
-            outs[s.id] = o
-            errs[s.id] = e2 + [e for e in errs[s.id] if e.origin != "rule" and e.category != "accuracy/untranslated"]
-            n += 1
-    return n
-
-
-def dedup_key(s: Segment, max_len: int) -> tuple | None:
-    """去重组的键：短文本 / 非对话类按（文本, 说话人）合并只译一次；None = 不参与去重。
-    对话按说话人分开：同一句「好。」不同角色说，日语一人称/语尾可能不同。omt fix 用同一个键同步改动。"""
-    if len(s.text) <= max_len or s.kind != "dialogue":
-        return (s.text, s.speaker if s.kind == "dialogue" else None)
+def dedup_key(s: Segment, max_len: int, dedup_dialogue: bool = False) -> tuple | None:
+    """去重组的键（B3）：默认只对非对话类行（UI/旁白/系统文本）去重，对白行留在场景上下文中翻译。
+    设置 dedup_dialogue=True 可切回旧行为（≤max_len 的短对话按 (text, speaker) 去重）。"""
+    if s.kind != "dialogue":
+        return (s.text, None)
+    if dedup_dialogue and len(s.text) <= max_len:
+        return (s.text, s.speaker)
     return None
-
-
-def _serious_cats(errs) -> Counter:
-    return Counter(e.category for e in errs if e.severity in ("major", "critical"))
 
 
 class Pipeline:
@@ -192,89 +135,54 @@ class Pipeline:
         rate = float(mode)  # 抽样率，按块哈希确定性抽样，可复现
         return has_rule_errors or int(hashlib.md5(chunk_key.encode()).hexdigest(), 16) % 1000 < rate * 1000
 
-    async def _lang_flow(self, lang: str, chunk: list[Segment], prot, brief: str, prev) -> tuple[dict, list]:
+    async def _lang_flow(self, lang: str, chunk: list[Segment], prot, brief: str, prev) -> tuple[dict, list, list]:
         tr = TranslatorAgent(self.ctx, lang)
-        outs = await tr.run(chunk, prot, brief, prev)
-        by_id = {s.id: s for s in chunk}
-        check = lambda s, text: check_segment(s.id, s.text, text, lang, self.kb, prot[s.id], s.speaker, s.kind)  # noqa: E731
-        rule = {s.id: check(s, outs.get(s.id, "")) for s in chunk}
+        raw_outs = await tr.run(chunk, prot, brief, prev)
+        outs: dict[str, str] = {s.id: ProtectedText(raw_outs.get(s.id, "")) for s in chunk}
+        voice_flag = self.p.get("voice_transforms", True)
+        finals: dict[str, FinalText] = {
+            s.id: finalize_text(prot[s.id], outs[s.id], s.speaker, lang, self.kb, voice_flag) for s in chunk
+        }
+        # B1+B2：保护态查 validate，最终态（已还原 + 口癖）跑规则 QA 与 Reviewer
+        rule = {s.id: check_protected_and_final(s.id, s.text, outs[s.id], finals[s.id], lang, self.kb, prot[s.id],
+                                                s.speaker, s.kind)
+                for s in chunk}
         errs = {k: list(v) for k, v in rule.items()}
         key = f"{chunk[0].scene_id}:{chunk[0].id}:{lang}"
         reviewed = self._review_on(key, any(rule.values()))
-        if reviewed:
+        rv = ReviewerAgent(self.ctx, lang) if reviewed else None
+        if rv is not None:
             try:
-                for e in await ReviewerAgent(self.ctx, lang).run(chunk, outs):
+                for e in await rv.run(chunk, finals):
                     errs[e.seg_id].append(e)
-            except (ValueError, EmptyResponse) as ex:  # 评审输出坏了 / 空回复（重试无意义）：这一块当作没评审，
-                # 只按规则修订，译文照常保留。网络错误仍然上抛成 failed_chunk（重跑时翻译走缓存，只补评审）
+            except (ValueError, EmptyResponse) as ex:
                 print(f"[review] {key} failed: {ex}")
                 self.ctx.stats.event("review_failed")
                 reviewed = False
+                rv = None
                 errs = {k: list(v) for k, v in rule.items()}
         pre = [e for v in errs.values() for e in v]
+        scores = {k: list(v) for k, v in errs.items()}
 
-        thr = self.p.get("edit_threshold", 5)
-        rule_fix = self.p.get("rule_fix", True)  # false = 规则错误不触发修订（消融：只靠 LLM 反思）
-        verify = self.p.get("verify_edits", True)
-        glossary = tr.chunk_glossary(chunk)
-        trigger = lambda v: v if rule_fix else [e for e in v if e.origin != "rule"]  # noqa: E731
-        # 修订闭环：Editor 给候选 → 规则 QA（硬约束）→ 定向复核（复用 Reviewer，只看改过的行）
-        # → 候选严格更好才采用，否则回滚到旧译文。没被采用的行下一轮会被要求整行重写。
-        # 没评审过的块（review_mode=off/flagged）旧译文只有规则错误 → 候选也只过规则 QA，两边同口径。
-        # 复核失败 → 这一轮候选全部不采用（新旧两边口径不同，比较没有意义）。
-        # verify_edits=false 时跳过复核，直接采用候选，之后只按规则错误决定下一轮。
-        for rnd in range(self.p.get("max_edit_rounds", 2)):
-            bad = [by_id[i] for i, v in errs.items() if _pen(trigger(v)) >= thr]
-            if not bad:
-                break
-            fixed = await EditorAgent(self.ctx, lang).run(bad, {s.id: prot[s.id].text for s in bad},
-                                                          outs, errs, glossary, attempt=rnd, prev=prev)
-            cand = {i: t for i, t in fixed.items() if i in outs and t and t != outs[i]}
-            if not verify:
-                self.log["edits"] += len(cand)
-                outs.update(cand)
-                errs = {s.id: check(s, outs.get(s.id, "")) for s in chunk}
-                continue
-            new = {i: check(by_id[i], t) for i, t in cand.items()}
-            rv = ReviewerAgent(self.ctx, lang) if (cand and reviewed) else None
-            if rv is not None:
-                try:
-                    for e in await rv.run([by_id[i] for i in cand], cand):
-                        new[e.seg_id].append(e)
-                except Exception as ex:  # noqa: BLE001 —— 复核失败：保留旧译文
-                    print(f"[verify] {key} failed: {ex}")
-                    self.ctx.stats.event("verify_failed", len(cand))
-                    continue
-            accepted_map: dict[str, bool] = {}
-            for i, t in cand.items():
-                ok, _, _ = await decide_accept(by_id[i], outs[i], t, errs[i], new[i], errs[i], rv)
-                accepted_map[i] = ok
-            self._edit_accounting(errs, new, cand, accepted_map)
-            for i, t in cand.items():
-                if accepted_map[i]:
-                    outs[i], errs[i] = t, new[i]
-                    self.log["edits"] += 1
-        # 最后兜底：仍有中文残留的行单独逐行重译
-        if self.p.get("retranslate_fallback", True):
-            n_ret = await retranslate_untranslated(chunk, outs, errs, tr, prot, check, brief=brief)
-            if n_ret:
-                self.log["retranslated"] = self.log.get("retranslated", 0) + n_ret
-        post = [e for v in errs.values() for e in v if e.severity in ("major", "critical")]
-        return outs, pre, post
-
-    def _edit_accounting(self, old: dict, new: dict, cand: dict, accepted_map: dict[str, bool] | None = None) -> None:
-        """按类别比较修订前后的 major/critical 错误。
-        Fix Rate = 被修掉的原有错误 / 尝试修的原有错误；Regression = 引入了新类别严重错误的候选行 / 候选行。
-        统计的是 Editor 的原始表现（采用之前），回滚机制挡掉的那部分单独记在 rejected。"""
-        st = self.edit_stats
-        for i in cand:
-            o, n = _serious_cats(old[i]), _serious_cats(new[i])
-            st["candidates"] += 1
-            st["targeted_errors"] += sum(o.values())
-            st["fixed_errors"] += sum((o - n).values())
-            st["regressed_lines"] += bool(n - o)
-            ok = accepted_map[i] if accepted_map is not None else better(new[i], old[i])
-            st["accepted" if ok else "rejected"] += 1
+        res = await revise_group(
+            chunk, outs, prot, lang, self.ctx, errs, scores,
+            tr=tr, rv=rv, glossary=tr.chunk_glossary(chunk),
+            thr=self.p.get("edit_threshold", 5),
+            max_rounds=self.p.get("max_edit_rounds", 2),
+            verify=self.p.get("verify_edits", True),
+            rule_fix=self.p.get("rule_fix", True),
+            retranslate=self.p.get("retranslate_fallback", True),
+            voice_transforms=voice_flag,
+            brief=brief, prev=prev, editor_cls=EditorAgent, log_tag=f"verify {key}",
+        )
+        self.log["edits"] += res.stats.get("edits", 0)
+        if res.stats.get("retranslated"):
+            self.log["retranslated"] = self.log.get("retranslated", 0) + res.stats["retranslated"]
+        if res.verify_failed_count:
+            self.ctx.stats.event("verify_failed", res.verify_failed_count)
+        self.edit_stats.update(res.edit_accounting)
+        post = [e for v in res.errs.values() for e in v if e.severity in ("major", "critical")]
+        return res.finals, pre, post
 
     async def _safe_flow(self, lang, chunk, prot, brief, prev):
         """单块失败只影响这一块：译文留空并记录，重跑时只补这些块（成功的走缓存）。"""
@@ -304,12 +212,12 @@ class Pipeline:
                         brief_prev = brief
                 flows = await asyncio.gather(*[self._safe_flow(lang, chunk, prot, brief, prev[lang])
                                                for lang in self.langs])
-                for lang, (outs, pre_errs, post_errs) in zip(self.langs, flows):
+                for lang, (finals, pre_errs, post_errs) in zip(self.langs, flows):
                     for s in chunk:
-                        results[s.id][lang] = apply_voice(restore(prot[s.id], outs.get(s.id, ""), lang), s.speaker, lang, self.kb) \
-                            if self.p.get("voice_transforms", True) else restore(prot[s.id], outs.get(s.id, ""), lang)
-                    prev[lang] = [(s, outs.get(s.id, "")) for s in chunk[-3:]]
+                        results[s.id][lang] = str(finals.get(s.id, ""))
+                    prev[lang] = [(s, str(finals.get(s.id, ""))) for s in chunk[-3:]]
                     self.log["chunks"].append({"scene": chunk[0].scene_id, "lang": lang, "n": len(chunk),
+                                               "brief": brief,
                                                "pre_edit_errors": [e.to_dict() for e in pre_errs],
                                                "post_edit_errors": [e.to_dict() for e in post_errs]})
 
@@ -332,13 +240,14 @@ class Pipeline:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # 0) 去重：短文本 / 非对话类的完全重复只译一次（翻译记忆）
+        # 0) 去重（B3）：默认只对非对话行去重，对白行保留在原场景上下文中
         max_len = self.p.get("dedup_max_len", 12)
+        dedup_dlg = self.p.get("dedup_dialogue", False)
         canon: dict[tuple, str] = {}
         alias: dict[str, str] = {}
         uniq = []
         for s in segs:
-            k = dedup_key(s, max_len)
+            k = dedup_key(s, max_len, dedup_dlg)
             if k and k in canon:
                 alias[s.id] = canon[k]
                 continue
@@ -346,8 +255,8 @@ class Pipeline:
                 canon.setdefault(k, s.id)
             uniq.append(s)
 
-        # 1) 分块
-        chunks = group_scenes(uniq, self.p.get("chunk_lines", 40))
+        # 1) 分块（C2：行数 + 字符数双上限，避免长独白顶爆单槽上下文）
+        chunks = group_scenes(uniq, self.p.get("chunk_lines", 40), self.p.get("chunk_chars", 1800))
         by_scene = defaultdict(list)
         for ch in chunks:
             by_scene[ch[0].scene_id].append(ch)
@@ -398,6 +307,7 @@ class Pipeline:
             "events": dict(st.events),
             "edit_stats": self._edit_summary(),
             "release_ready": {lang: gate[lang]["release_ready"] for lang in self.langs},
+            "git_commit": _git_rev(),
             "backends": self._fingerprints(),
             "by_role": st.by_role,
         }

@@ -1,4 +1,4 @@
-"""A 阶段修复（A1–A7）与 4 级漏斗硬指标的回归测试（全部使用自编假数据）。"""
+"""A 阶段修复（A1–A7）与 L3 硬指标门禁的回归测试（全部使用自编假数据）。"""
 from __future__ import annotations
 
 import pytest
@@ -15,19 +15,13 @@ from omt.data import Segment, dump_jsonl
 from omt.evaluate import dedup_errors, evaluate
 from omt.kb.store import Character, KnowledgeBase, Term
 from omt.markup import protect
-from omt.pipeline import build_ctx, decide_accept, load_config, retranslate_untranslated
+from omt.pipeline import build_ctx, load_config
+from omt.revise import decide_accept, retranslate_untranslated
 from omt.qa.checks import check_segment
 from omt.qa.mqm import MQMError
 from omt.qa.release import release_check
 
 ROOT = Path(__file__).resolve().parent.parent
-KB_DIR = ROOT / "tests/fixtures/kb"  # 公开版：自编的示例 KB（真实 KB 不公开）
-
-
-def _need(rel: str):
-    if not (ROOT / rel).exists():
-        pytest.skip(f"{rel} 不随公开版提供")
-
 
 
 def _mini_kb() -> KnowledgeBase:
@@ -229,20 +223,37 @@ def test_a6_retranslate_untranslated_keeps_non_rule_errors():
         MQMError("r1", "ja", "style/register", "minor", "x", "keep me", "llm"),
     ]}
 
+    seen = {}
+
     class StubTr:
-        async def run(self, chunk, prot, brief, prev):
+        async def run(self, chunk, prot, brief, prev, temperature=0.2, extra_note=""):
+            seen["temperature"], seen["extra_note"] = temperature, extra_note
             return {"r1": "よし、行こう。"}
 
     check = lambda s, t: [] if "行こう" in t else [MQMError("r1", "ja", "accuracy/untranslated", "critical", "好的", "zh", "rule")]
     n = asyncio.run(retranslate_untranslated([seg], outs, errs, StubTr(), {"r1": protect(seg.text)}, check))
     assert n == 1 and outs["r1"] == "よし、行こう。"
+    assert seen["temperature"] == 0.5 and "好的" in seen["extra_note"]
     assert len(errs["r1"]) == 1 and errs["r1"][0].category == "style/register" and errs["r1"][0].origin == "llm"
+
+    # 第 1 次（temp=0.5）仍残留中文时，自动升温度到 0.7 做第 2 次重试
+    temps = []
+
+    class RetryTr:
+        async def run(self, chunk, prot, brief, prev, temperature=0.2, extra_note=""):
+            temps.append(temperature)
+            return {"r1": "好的，走吧。" if len(temps) == 1 else "よし、行こう。"}
+
+    outs2 = {"r1": "好的，走吧。"}
+    errs2 = {"r1": [MQMError("r1", "ja", "accuracy/untranslated", "critical", "好的", "zh", "rule")]}
+    n2 = asyncio.run(retranslate_untranslated([seg], outs2, errs2, RetryTr(), {"r1": protect(seg.text)}, check))
+    assert n2 == 1 and outs2["r1"] == "よし、行こう。" and temps == [0.5, 0.7]
 
 
 # ---------- L3 硬指标门禁脚本测试 ----------
 
+@pytest.mark.skip(reason="scripts/ 不随公开版提供")
 def test_l3_gate_script(tmp_path):
-    _need("scripts/check_l3_gate.py")
     run = tmp_path / "r"
     run.mkdir()
     (run / "release.json").write_text(json.dumps({"en": {"release_ready": True}, "ja": {"release_ready": True}, "release_ready": True}))

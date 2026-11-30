@@ -3,8 +3,8 @@
 性能要点：
 - 缓存键 = (backend, model, system, user, temperature)。重跑/断点续跑时已完成的请求零成本。
 - system prompt 刻意设计为“稳定前缀”（L0 规则 + L2 设定），只有 user 部分随块变化：
-  llama.cpp 走 cache_prompt，前缀 KV 可以复用。
-- 每个后端一个 Semaphore，各自按承载能力限流。
+  Anthropic 走 cache_control，llama.cpp 走 cache_prompt，前缀 KV 都能复用。
+- 每个后端一个 Semaphore，本地 4090 和云 API 各自按承载能力限流。
 """
 from __future__ import annotations
 
@@ -118,11 +118,15 @@ class LLMClient:
         key = self._key(req)
         path = self.cache_dir / f"{key}.json" if self.cache_dir else None
         if path and path.exists():
-            d = json.loads(path.read_text(encoding="utf-8"))
-            r = LLMResult(text=d["text"], cached=True, orig=d.get("cost"))
-            if stats:
-                stats.add(req.role, r)
-            return r
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                r = LLMResult(text=d["text"], cached=True, orig=d.get("cost"))
+            except (json.JSONDecodeError, KeyError, TypeError, OSError):
+                path.unlink(missing_ok=True)  # 损坏缓存自动清理并重建，不阻断运行
+            else:
+                if stats:
+                    stats.add(req.role, r)
+                return r
         last = None
         for attempt in range(self.retries):
             try:

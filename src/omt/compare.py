@@ -12,8 +12,10 @@ import random
 from collections import defaultdict
 from pathlib import Path
 
+from .data import read_jsonl
 from .evaluate import load_rows
 from .markup import plain
+from .qa.mqm import error_penalty
 
 
 def _sfx(tag: str | None) -> str:
@@ -24,7 +26,7 @@ def load_errors(run: str | Path, tag: str | None = None) -> list[dict]:
     p = Path(run) / f"eval_errors{_sfx(tag)}.jsonl"
     if not p.exists():
         raise FileNotFoundError(f"{p} 不存在：先运行 omt eval -r {run} [--judge]" + (f" --tag {tag}" if tag else ""))
-    return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return read_jsonl(p)
 
 
 class MixedEvalError(ValueError):
@@ -44,8 +46,8 @@ def fingerprint_diff(rep_a: dict, rep_b: dict) -> list[str] | None:
     return [k for k in ("kb", "code", "judge") if fa.get(k) != fb.get(k)]
 
 
-# 运行间随机性基准（来自同配置 5511 行全量 3 次独立运行统计）：
-# 同配置两次运行的「每 100 字罚分」差值的均方根，以及两次之间译文不同的行占比。
+# 运行间随机性（docs/handover/02 §4.5b，runs/baseline/fix/variance.json：同配置 5511 行全量翻 3 次）：
+# 同配置两次运行的「每 100 字罚分」差值的均方根，以及两次之间译文不同的行占比（A7）。
 # 配对 bootstrap 只对场景重抽样，不含这部分随机性 → 用它给差值标一个噪声下限（量级估计，不是精确阈值）
 RUN_NOISE = {("qwen", "en"): (0.0442, 0.556), ("qwen", "ja"): (0.1432, 0.691),
              ("gemma", "en"): (0.0829, 0.556), ("gemma", "ja"): (0.0691, 0.691)}
@@ -99,9 +101,7 @@ def flag_agreement(errs_a: list[dict], errs_b: list[dict], ids: set[str], lang: 
 
 
 def _penalty(e: dict) -> float:
-    if e["category"] == "fluency/punctuation" and e["severity"] == "minor":
-        return 0.1
-    return {"critical": 25.0, "major": 5.0, "minor": 1.0}.get(e["severity"], 1.0)
+    return error_penalty(e["category"], e["severity"])
 
 
 def paired_bootstrap(a_by_scene: dict, b_by_scene: dict, chars_by_scene: dict, n: int = 2000,
@@ -140,9 +140,9 @@ def compare(run_a: str | Path, run_b: str | Path, langs: list[str], origin: str 
     # 同一个 id 两边原文不同（重抓后行号错位）→ 不是同一句，排除
     zh_mismatch = {i for i in common if rows_a[i]["zh"] != rows_b[i]["zh"]}
     common -= zh_mismatch
-    # 总分比较（origin is None）跳过被去重的重复条目；单来源比较（--origin llm/rule）保留全部原始条目
+    # 总分比较（origin is None）跳过被去重的重复条目（A4）和 audit 模式条目（B7）；单来源比较保留全部 enforce 条目
     def _keep(e: dict) -> bool:
-        if e["seg_id"] not in common:
+        if e["seg_id"] not in common or e.get("mode", "enforce") != "enforce":
             return False
         if origin is None:
             return not e.get("deduped")

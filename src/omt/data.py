@@ -1,24 +1,22 @@
-"""数据层：统一的 Segment 结构 + 两种输入来源。
+"""数据层：统一的 Segment 结构 + JSONL 读写与场景切块。
 
-1. JSONL（推荐）：每行一个对象 {id, text, scene_id?, order?, speaker?, kind?, refs?}
-   —— 有说话人和场景信息时质量最好（角色口吻、上下文）。
-2. TextMap 版本差分：TextMapCHS.json(旧版本) vs TextMapCHS.json(3.0)，
-   新增/改动的 hash 即 3.0 新文本；可选 scene_map.csv 补充 hash→场景/说话人/顺序。
-   官方 EN/JP TextMap 若提供，作为 refs 只用于评测，绝不进入翻译 prompt。
+JSONL 格式：每行一个对象 {id, text, scene_id?, order?, speaker?, kind?, refs?}
+—— 有说话人和场景信息时质量最好（角色口吻、上下文）。
 """
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Iterable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Segment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str
     text: str
     scene_id: str = "_noscene"
@@ -33,14 +31,14 @@ class Segment(BaseModel):
         return hashlib.sha1(self.text.encode("utf-8")).hexdigest()[:16]
 
 
-def load_jsonl(path: str | Path) -> list[Segment]:
-    segs = []
+def read_jsonl(path: str | Path) -> list[dict]:
+    """统一 JSONL 读取入口：逐行解析非空行返回 dict 列表。"""
     with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                segs.append(Segment(**json.loads(line)))
-    return segs
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def load_jsonl(path: str | Path) -> list[Segment]:
+    return [Segment(**r) for r in read_jsonl(path)]
 
 
 def dump_jsonl(rows: Iterable[dict], path: str | Path) -> None:
@@ -50,67 +48,25 @@ def dump_jsonl(rows: Iterable[dict], path: str | Path) -> None:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
-def _load_textmap(path: str | Path | None) -> dict[str, str]:
-    if not path:
-        return {}
-    with open(path, encoding="utf-8") as f:
-        return {str(k): v for k, v in json.load(f).items()}
-
-
-def from_textmap_diff(
-    new_chs: str | Path,
-    old_chs: str | Path | None = None,
-    ref_en: str | Path | None = None,
-    ref_ja: str | Path | None = None,
-    scene_map: str | Path | None = None,
-    min_len: int = 2,
-) -> list[Segment]:
-    """取出 new 版本中新增或改动的中文条目。
-
-    scene_map.csv 列：hash,scene_id,order,speaker,kind（可缺列）。没有 scene_map 时
-    所有条目落在 _noscene，按 hash 数值排序（上下文质量会下降，但流程可跑）。
-    """
-    new, old = _load_textmap(new_chs), _load_textmap(old_chs)
-    en, ja = _load_textmap(ref_en), _load_textmap(ref_ja)
-    meta: dict[str, dict] = {}
-    if scene_map:
-        with open(scene_map, encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                meta[row["hash"]] = row
-
-    segs = []
-    for h, text in new.items():
-        if not text or len(text.strip()) < min_len:
-            continue
-        if old and old.get(h) == text:
-            continue
-        m = meta.get(h, {})
-        refs = {k: v for k, v in (("en", en.get(h)), ("ja", ja.get(h))) if v}
-        segs.append(
-            Segment(
-                id=h,
-                text=text,
-                scene_id=m.get("scene_id") or "_noscene",
-                order=int(m.get("order") or 0),
-                speaker=m.get("speaker") or None,
-                kind=m.get("kind") or "dialogue",
-                refs=refs,
-            )
-        )
-    segs.sort(key=lambda s: (s.scene_id, s.order, int(s.id) if s.id.lstrip("-").isdigit() else 0))
-    return segs
-
-
-def group_scenes(segs: list[Segment], max_lines: int = 40) -> list[list[Segment]]:
-    """按场景分组，长场景切成 ≤max_lines 的块（翻译的最小调度单元）。"""
+def group_scenes(segs: list[Segment], max_lines: int = 40, max_chars: int = 0) -> list[list[Segment]]:
+    """按场景分组，长场景按行数（max_lines）与字符数（max_chars，>0 生效）双上限切块。"""
     by_scene: dict[str, list[Segment]] = defaultdict(list)
     for s in segs:
         by_scene[s.scene_id].append(s)
     chunks = []
     for scene in by_scene.values():
         scene.sort(key=lambda s: s.order)
-        for i in range(0, len(scene), max_lines):
-            chunks.append(scene[i : i + max_lines])
+        cur: list[Segment] = []
+        cur_chars = 0
+        for s in scene:
+            n_ch = len(s.text)
+            if cur and (len(cur) >= max_lines or (max_chars > 0 and cur_chars + n_ch > max_chars)):
+                chunks.append(cur)
+                cur, cur_chars = [], 0
+            cur.append(s)
+            cur_chars += n_ch
+        if cur:
+            chunks.append(cur)
     return chunks
 
 

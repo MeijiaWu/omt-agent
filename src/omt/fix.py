@@ -21,18 +21,14 @@ from .agents.translator import TranslatorAgent
 from .compare import load_errors
 from .data import Segment, dump_jsonl
 from .evaluate import load_rows
-from .voice import apply_voice
-from .markup import protect, reprotect, restore
-from .pipeline import Pipeline, _pen, decide_accept, dedup_key, retranslate_untranslated
-from .qa.checks import check_segment
+from .markup import ProtectedText, finalize_text, protect, reprotect
+from .pipeline import build_ctx, dedup_key
+from .qa.checks import check_protected_and_final
 from .qa.mqm import MQMError
 from .qa.release import release_check
+from .revise import _fmt, pen as _pen, revise_group
 
 SEV_RANK = {"minor": 0, "major": 1, "critical": 2}
-
-
-def _fmt(e: MQMError) -> str:
-    return f"{e.severity} {e.category} [{e.origin}] {e.span}"
 
 
 def _judge_errors(run: Path, tags: list[str | None], min_sev: str) -> dict[tuple[str, str], list[MQMError]]:
@@ -62,9 +58,11 @@ async def fix_run(cfg: dict, kb, run: str | Path, out: str | Path, tags: list[st
                   min_sev: str = "critical", backend: str | None = None, group: int = 10) -> dict:
     run, out = Path(run), Path(out)
     rows = load_rows(run / "translations.jsonl")
-    pipe = Pipeline(cfg, kb, backend)
-    langs = pipe.langs
-    thr = pipe.p.get("edit_threshold", 5)
+    row_by_id = {r["id"]: r for r in rows}
+    ctx = build_ctx(cfg, kb, backend)
+    p_cfg = cfg.get("pipeline", {})
+    langs = p_cfg.get("langs", ["en", "ja"])
+    thr = p_cfg.get("edit_threshold", 5)
     judge = _judge_errors(run, tags, min_sev)
     segs = {r["id"]: Segment(id=r["id"], text=r["zh"], scene_id=r.get("scene_id") or "_noscene",
                              order=r.get("order") or 0, speaker=r.get("speaker"), kind=r.get("kind") or "dialogue")
@@ -73,10 +71,33 @@ async def fix_run(cfg: dict, kb, run: str | Path, out: str | Path, tags: list[st
     log: dict = {"source_run": str(run), "tags": tags, "min_severity": min_sev, "lines": [], "stats": {}}
     new_text = {lang: {} for lang in langs}
 
+    # B5：从 run_log.json / source_run_log.json 加载保存过的场景摘要（如有）
+    scene_briefs: dict[str, str] = {}
+    for log_name in ("run_log.json", "source_run_log.json"):
+        lp = run / log_name
+        if lp.exists():
+            try:
+                for ch in json.loads(lp.read_text(encoding="utf-8")).get("chunks") or []:
+                    if ch.get("brief") and ch.get("scene") not in scene_briefs:
+                        scene_briefs[ch["scene"]] = ch["brief"]
+            except Exception:  # noqa: BLE001
+                pass
+            if scene_briefs:
+                break
+
+    voice_flag = p_cfg.get("voice_transforms", True)
+    dedup_dlg = p_cfg.get("dedup_dialogue", False)
+
     for lang in langs:
-        check = lambda s, t: check_segment(s.id, s.text, t, lang, kb, prot[s.id], s.speaker, s.kind)  # noqa: E731
-        cur = {r["id"]: reprotect(prot[r["id"]], r.get(lang) or "") for r in rows}
-        # 同场景按 order 排序，用于给 Editor / 重翻提供前 3 行当前译文
+        cur = {r["id"]: ProtectedText(reprotect(prot[r["id"]], r.get(lang) or "")) for r in rows}
+        finals = {r["id"]: finalize_text(prot[r["id"]], cur[r["id"]], segs[r["id"]].speaker, lang, kb, voice_flag)
+                  for r in rows}
+        check = lambda s, ptxt, ftxt=None: check_protected_and_final(  # noqa: E731
+            s.id, s.text, ptxt,
+            ftxt if ftxt is not None else finalize_text(prot[s.id], ptxt, s.speaker, lang, kb, voice_flag),
+            lang, kb, prot[s.id], s.speaker, s.kind,
+        )
+        # 同场景按 order 排序，用于给 Editor / 重翻提供前 3 行当前译文（A5、A6）
         scene_rows: dict[str, list[dict]] = defaultdict(list)
         for r in rows:
             scene_rows[segs[r["id"]].scene_id].append(r)
@@ -87,12 +108,12 @@ async def fix_run(cfg: dict, kb, run: str | Path, out: str | Path, tags: list[st
         def _prev_lines(s: Segment) -> list[tuple[Segment, str]]:
             rs = scene_rows[s.scene_id]
             idx = pos_in_scene[s.id]
-            return [(segs[r["id"]], cur[r["id"]]) for r in rs[max(0, idx - 3):idx]]
+            return [(segs[r["id"]], str(finals[r["id"]])) for r in rs[max(0, idx - 3):idx]]
 
         errs, why = {}, {}
         for r in rows:
             s = segs[r["id"]]
-            rule = check(s, cur[s.id])
+            rule = check(s, cur[s.id], finals[s.id])
             j = judge.get((s.id, lang), [])
             if _pen(rule) >= thr or j:
                 errs[s.id] = rule + j
@@ -103,69 +124,41 @@ async def fix_run(cfg: dict, kb, run: str | Path, out: str | Path, tags: list[st
         groups = [g[k:k + group] for g in by_scene.values() for k in range(0, len(g), group)]
         st = Counter(targets=len(errs))
         before = {i: list(v) for i, v in errs.items()}
-        tr = TranslatorAgent(pipe.ctx, lang)
-        rv = ReviewerAgent(pipe.ctx, lang)
+        tr = TranslatorAgent(ctx, lang)
+        rv = ReviewerAgent(ctx, lang)
         rejected: dict[str, list] = {}
         accepted_info: dict[str, list] = {}
         for g in groups:
             g = sorted(g, key=lambda s: s.order)
             gloss = tr.chunk_glossary(g)
-            todo = list(g)
             g_prev = _prev_lines(g[0])
-            # 旧译文的同口径分数：规则 QA + 同一个 Reviewer 独立打分（judge 报的错只进 errs 当提示，不参与打分比较）
-            score = {s.id: check(s, cur[s.id]) for s in g}
+            g_brief = scene_briefs.get(g[0].scene_id, "")
+            # 旧译文的同口径分数：最终态规则 QA + 同一个 Reviewer 审最终态（B1+B2）
+            score = {s.id: check(s, cur[s.id], finals[s.id]) for s in g}
             try:
-                for e in await rv.run(g, cur):
+                for e in await rv.run(g, {s.id: finals[s.id] for s in g}):
                     score[e.seg_id].append(e)
             except Exception as ex:  # noqa: BLE001 —— 旧译文评不了分就没法比较，整组保留旧译文
                 print(f"[fix] {lang} review of old text failed on {g[0].id}: {ex}")
                 st["review_failed"] += len(g)
                 continue
-            for rnd in range(pipe.p.get("max_edit_rounds", 2)):
-                if not todo:
-                    break
-                try:
-                    fixed = await EditorAgent(pipe.ctx, lang).run(todo, {s.id: prot[s.id].text for s in todo},
-                                                                  cur, errs, gloss, attempt=rnd, prev=g_prev)
-                except Exception as ex:  # noqa: BLE001
-                    print(f"[fix] {lang} editor failed on {todo[0].id}: {ex}")
-                    break
-                cand = {i: t for i, t in fixed.items() if i in errs and t and t != cur[i]}
-                new = {i: check(segs[i], t) for i, t in cand.items()}
-                if cand:
-                    try:
-                        for e in await rv.run([segs[i] for i in cand], cand):
-                            new[e.seg_id].append(e)
-                    except Exception as ex:  # noqa: BLE001 —— 复核失败：这一轮候选都不采用
-                        print(f"[fix] verify failed: {ex}")
-                        st["verify_failed"] += len(cand)
-                        continue
-                for i, t in cand.items():
-                    st["candidates"] += 1
-                    ok, path, pair_detail = await decide_accept(segs[i], cur[i], t, score[i], new[i], errs[i], rv)
-                    if ok:
-                        cur[i], errs[i], score[i] = t, new[i], new[i]
-                        st["accepted"] += 1
-                        st[f"accepted_{path}"] += 1
-                        accepted_info.setdefault(i, []).append({"round": rnd, "path": path,
-                                                                **({"pair": pair_detail} if pair_detail else {})})
-                    else:
-                        st["rejected"] += 1
-                        st[f"rejected_{path}"] += 1
-                        rejected.setdefault(i, []).append({"round": rnd, "reason": path, "text": restore(prot[i], t, lang),
-                                                           "old_score": [_fmt(e) for e in score[i]],
-                                                           "new_score": [_fmt(e) for e in new[i]],
-                                                           **({"pair": pair_detail} if pair_detail else {})})
-                todo = [s for s in todo if _pen(errs[s.id]) >= thr]
-            # 兜底：还剩中文残留的逐行重译（保留非规则错误，带前 3 行当前译文）
-            n_ret = await retranslate_untranslated(g, cur, errs, tr, prot, check, brief="", prev_fn=_prev_lines)
-            if n_ret:
-                st["retranslated"] += n_ret
+            res = await revise_group(
+                g, cur, prot, lang, ctx, errs, score,
+                tr=tr, rv=rv, glossary=gloss,
+                thr=thr, max_rounds=p_cfg.get("max_edit_rounds", 2),
+                verify=True, rule_fix=True, retranslate=True, voice_transforms=voice_flag,
+                brief=g_brief, prev=g_prev, prev_fn=_prev_lines,
+                editor_cls=EditorAgent, log_tag="fix",
+            )
+            finals.update(res.finals)
+            for k, v in res.stats.items():
+                if k != "edits":
+                    st[k] += v
+            accepted_info.update(res.accepted_info)
+            rejected.update(res.rejected_info)
         for i in before:
-            final = restore(prot[i], cur[i], lang)
-            if pipe.p.get("voice_transforms", True):
-                final = apply_voice(final, segs[i].speaker, lang, kb)
-            old = next(r for r in rows if r["id"] == i).get(lang) or ""
+            final = str(finals[i])
+            old = row_by_id[i].get(lang) or ""
             if final != old:
                 new_text[lang][i] = final
             log["lines"].append({"id": i, "lang": lang, "why": why[i], "changed": final != old, "zh": segs[i].text,
@@ -174,11 +167,11 @@ async def fix_run(cfg: dict, kb, run: str | Path, out: str | Path, tags: list[st
                                  "errors_after": [_fmt(e) for e in errs[i]],
                                  **({"accepted": accepted_info[i]} if i in accepted_info else {}),
                                  **({"rejected": rejected[i]} if i in rejected else {})})
-        # 去重组同步：组里旧译文相同的行，取（按行序）第一个改动套用到全组
-        max_len = pipe.p.get("dedup_max_len", 12)
+        # 去重组同步：仅同步实际参与去重的组（B3 默认仅非对话行）
+        max_len = p_cfg.get("dedup_max_len", 12)
         members = defaultdict(list)
         for r in rows:
-            k = dedup_key(segs[r["id"]], max_len)
+            k = dedup_key(segs[r["id"]], max_len, dedup_dlg)
             if k:
                 members[(k, r.get(lang) or "")].append(r)
         for (_, old), rs in members.items():
@@ -210,8 +203,8 @@ async def fix_run(cfg: dict, kb, run: str | Path, out: str | Path, tags: list[st
             if r["id"] in new_text[lang]:
                 r[lang] = new_text[lang][r["id"]]
     dump_jsonl(rows, out / "translations.jsonl")
-    log["stats"]["llm"] = {"calls": pipe.ctx.stats.calls, "cache_hits": pipe.ctx.stats.cache_hits,
-                           "tokens_in": pipe.ctx.stats.in_tokens, "tokens_out": pipe.ctx.stats.out_tokens}
+    log["stats"]["llm"] = {"calls": ctx.stats.calls, "cache_hits": ctx.stats.cache_hits,
+                           "tokens_in": ctx.stats.in_tokens, "tokens_out": ctx.stats.out_tokens}
     (out / "fix_log.json").write_text(json.dumps(log, ensure_ascii=False, indent=1), encoding="utf-8")
     failed = src_log.get("failed_chunks")
     if run != out:

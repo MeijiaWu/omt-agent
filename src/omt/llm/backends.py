@@ -11,7 +11,7 @@ from .base import EmptyResponse, LLMClient, LLMRequest, LLMResult
 
 
 class OpenAICompatClient(LLMClient):
-    """OpenAI 兼容接口：llama.cpp server / vLLM / OpenAI / DeepSeek / Qwen API 通用。"""
+    """OpenAI 兼容接口：llama.cpp server / vLLM 等本地服务通用。"""
     name = "openai_compat"
 
     def __init__(self, base_url: str, model: str, api_key_env: str | None = None, **kw):
@@ -19,6 +19,9 @@ class OpenAICompatClient(LLMClient):
         import httpx
         self.base_url = base_url.rstrip("/")
         key = os.environ.get(api_key_env, "") if api_key_env else ""
+        if api_key_env and not key:
+            raise RuntimeError(f"环境变量 {api_key_env} 未设置：export {api_key_env}=sk-... "
+                               f"或在 config 的 roles 里改用 local 后端")
         self.http = httpx.AsyncClient(timeout=600, headers={"Authorization": f"Bearer {key}"} if key else {})
 
     async def _call(self, req: LLMRequest) -> LLMResult:
@@ -59,14 +62,50 @@ class OpenAICompatClient(LLMClient):
     def fingerprint(self) -> dict:
         """llama-server 的 /props 给出实际加载的 gguf 和槽位配置，写进 run_log 便于复现。"""
         fp = super().fingerprint()
-        try:
-            import httpx
-            d = httpx.get(self.base_url.removesuffix("/v1") + "/props", timeout=2).json()
-            fp.update(model_path=d.get("model_path"), total_slots=d.get("total_slots"),
-                      n_ctx_per_slot=(d.get("default_generation_settings") or {}).get("n_ctx"))
-        except Exception:  # noqa: BLE001 —— 不是 llama-server 或没开，跳过
-            pass
+        fp["base_url"] = self.base_url
+        if "localhost" in self.base_url or "127.0.0.1" in self.base_url:
+            try:
+                import httpx
+                d = httpx.get(self.base_url.removesuffix("/v1") + "/props", timeout=2).json()
+                fp.update(model_path=d.get("model_path"), total_slots=d.get("total_slots"),
+                          n_ctx_per_slot=(d.get("default_generation_settings") or {}).get("n_ctx"))
+            except Exception:  # noqa: BLE001 —— 不是 llama-server 或没开，跳过
+                pass
         return fp
+
+
+class AnthropicClient(LLMClient):
+    """Anthropic Messages API；system 前缀打 cache_control，跨块复用。"""
+    name = "anthropic"
+
+    def __init__(self, model: str, api_key_env: str = "ANTHROPIC_API_KEY", **kw):
+        super().__init__(model=model, **kw)
+        import httpx
+        key = os.environ.get(api_key_env, "")
+        if not key:
+            raise RuntimeError(f"环境变量 {api_key_env} 未设置：export {api_key_env}=sk-ant-... "
+                               f"或在 config 的 roles 里改用 local 后端")
+        self.http = httpx.AsyncClient(timeout=600, headers={
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        })
+
+    async def _call(self, req: LLMRequest) -> LLMResult:
+        user = req.user + ("\n\nRespond with JSON only." if req.json_mode else "")
+        body = {
+            "model": self.model,
+            "max_tokens": req.max_tokens,
+            "temperature": req.temperature,
+            "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": user}],
+        }
+        r = await self.http.post("https://api.anthropic.com/v1/messages", json=body)
+        r.raise_for_status()
+        d = r.json()
+        text = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text")
+        u = d.get("usage", {})
+        return LLMResult(text, u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0), u.get("output_tokens", 0))
 
 
 class MockLLM(LLMClient):
@@ -124,5 +163,5 @@ class MockLLM(LLMClient):
 def build_client(cfg: dict, cache_dir: str | None) -> LLMClient:
     cfg = dict(cfg)
     kind = cfg.pop("type")
-    cls = {"openai_compat": OpenAICompatClient, "mock": MockLLM}[kind]
+    cls = {"openai_compat": OpenAICompatClient, "anthropic": AnthropicClient, "mock": MockLLM}[kind]
     return cls(cache_dir=cache_dir, **cfg)

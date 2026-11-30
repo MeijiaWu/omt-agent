@@ -21,10 +21,10 @@ _PAIR_CLOSE = re.compile(r"</(color|i|b|u|unbreak|size)>")
 _GENDER = re.compile(r"\{M#([^}]*)\}\{F#([^}]*)\}")
 _RUBY = re.compile(r"\{RUBY_B#([^}]*)\}(.*?)\{RUBY_E#\}")
 
-# 性别分支的放行规则（主角台词可按男女分两种说法）：
-#   ① 说话人是主角（开拓者），或者是对话选项
-#   ② 原文有「他/她」斜杠写法
-# 其他情况下原文没有的分支仍判为 critical。内容完全相同的两支一律合并成一句。
+# 性别分支的放行规则（2026-11-25 用户决定：按官方语音的做法，开拓者台词可以按男女分两种说法）：
+#   ① 说话人是开拓者，或者是对话选项（选项就是玩家=开拓者说的话；官方 JA 语音本来就有 _m/_f 两版）
+#   ② 原文有「他/她」：wiki 把游戏里的 {M#他}{F#她} 压平成了斜杠，指的是开拓者（「暖男/暖女」多为选项，由 ① 覆盖）
+# 其他情况下原文没有的分支仍是 critical（游戏里会多出一个分支）。内容完全相同的两支一律合并成一句。
 TRAILBLAZER = frozenset({"开拓者"})
 _SLASH_GENDER = re.compile(r"[他她][/／][他她]")
 
@@ -104,7 +104,7 @@ def validate(p: Protected, translated: str, allow_gender: bool = False) -> list[
     nm, nf, need_m = translated.count("⟦M:"), translated.count("⟦F:"), p.text.count("⟦M:")
     if nm != nf or (nm < need_m if allow_gender else nm != need_m):
         problems.append("gender branch {M#}{F#} count mismatch")
-    # 模型自己写出原始游戏标签（如原文「好男孩/好女孩」被改写成 {M#…}{F#…}）：原文没有的结构，游戏里会变成多余分支
+    # 模型自己写出原始游戏标签（如原文「暖男/暖女」被改写成 {M#…}{F#…}）：原文没有的结构，游戏里会变成多余分支
     # 两支相同的会在 restore 里合并，不算问题；放行时完整的 {M#…}{F#…} 也不算
     t = merge_identical_gender(translated)
     if allow_gender:
@@ -135,14 +135,42 @@ def restore(p: Protected, translated: str, lang: str) -> str:
     return t
 
 
+_PROT_GENDER = re.compile(r"⟦M:([^⟧]*)⟧\s*⟦F:([^⟧]*)⟧")
+_PROT_RUBY = re.compile(r"⟦R:[^⟧]*⟧(.*?)⟦/R⟧")
+_PROT_ATOM = re.compile(r"⟦P\d+⟧")
+_PROT_TAG = re.compile(r"⟦/?T\d+⟧")
+
+
+class ProtectedText(str):
+    """显式形态标记：已替换为 ⟦…⟧ 占位符的保护态文本（仅 Translator / Editor / validate 使用）。"""
+
+
+class FinalText(str):
+    """显式形态标记：已还原游戏标记并套用口癖音变的最终态文本（规则 QA / Reviewer / Judge / 落盘统一使用）。"""
+
+
 def plain(text: str) -> str:
-    """去掉所有标记，供术语匹配 / 计数 / chrF 使用。"""
-    t = _GENDER.sub(r"\1", text)
+    """去掉所有标记（同时兼容原始游戏标记与 ⟦…⟧ 保护态标记），供术语匹配 / 计数 / chrF 使用。"""
+    t = _PROT_GENDER.sub(r"\1", text)
+    t = _PROT_RUBY.sub(r"\1", t)
+    t = _PROT_ATOM.sub(" ", t)
+    t = _PROT_TAG.sub("", t)
+    t = _GENDER.sub(r"\1", t)
     t = _RUBY.sub(r"\2", t)
     t = _ATOMIC.sub(" ", t)
     t = _PAIR_OPEN.sub("", t)
     t = _PAIR_CLOSE.sub("", t)
     return t
+
+
+def finalize_text(p: Protected, protected_out: str, speaker: str | None, lang: str, kb,
+                  apply_voice_flag: bool = True) -> FinalText:
+    """统一出口（B1 + B2）：保护态 → 还原原始标记 →（可选）确定性口癖音变 → FinalText。"""
+    from .voice import apply_voice
+    txt = restore(p, protected_out, lang)
+    if apply_voice_flag:
+        txt = apply_voice(txt, speaker, lang, kb)
+    return FinalText(txt)
 
 
 def color_spans(text: str) -> list[str]:

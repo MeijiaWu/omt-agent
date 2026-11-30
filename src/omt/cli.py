@@ -1,11 +1,11 @@
 """命令行入口。
 
-  omt mine       旧版本三语 TextMap → 挖掘术语表（L1/L2 的 mined 层）
-  omt prepare    TextMap 版本差分 → 3.0 新增文本 JSONL
   omt translate  端到端多 agent 翻译
   omt eval       MQM / 术语准确率 / 一人称一致性 / chrF 报告 + 发布门禁
   omt compare    两次运行按场景配对 bootstrap，判断差异是否显著
+  omt fix        定点修订（规则 QA major+ 或 judge critical）
   omt check      只跑发布门禁（不需要模型）
+  omt scrape     米游社 wiki 剧情 → JSONL（本地运行）
 
 translate / eval 都支持：
   --set pipeline.review_mode=off   覆盖配置（可多次；值按 YAML 解析）——消融实验用
@@ -21,9 +21,9 @@ from pathlib import Path
 import yaml
 
 from .compare import MixedEvalError, compare, render_compare
-from .data import dump_jsonl, from_textmap_diff, load_jsonl, sample_scenes
+from .config import validate_config
+from .data import dump_jsonl, load_jsonl, sample_scenes
 from .evaluate import eval_fingerprint, evaluate, load_rows, render_md
-from .kb.miner import mine, write_glossary
 from .kb.store import KnowledgeBase
 from .pipeline import Pipeline, build_ctx, load_config
 from .qa.release import release_check
@@ -71,26 +71,16 @@ def apply_overrides(cfg: dict, sets: list[str]) -> dict:
         for k in keys[:-1]:
             node = node.setdefault(k, {})
         node[keys[-1]] = yaml.safe_load(raw)
-    return cfg
+    return validate_config(cfg) if (sets and {"backends", "roles"} <= set(cfg)) else cfg
 
 
 def _load_cfg(a) -> dict:
-    return apply_overrides(load_config(a.config), a.set)
+    return validate_config(apply_overrides(load_config(a.config), a.set))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser("omt")
     sub = ap.add_subparsers(dest="cmd", required=True)
-
-    m = sub.add_parser("mine")
-    m.add_argument("--chs", required=True); m.add_argument("--en", required=True); m.add_argument("--ja", required=True)
-    m.add_argument("-o", "--out", default="kb/mined/glossary_mined.yaml")
-    m.add_argument("--min-count", type=int, default=2)
-
-    p = sub.add_parser("prepare")
-    p.add_argument("--new-chs", required=True); p.add_argument("--old-chs")
-    p.add_argument("--ref-en"); p.add_argument("--ref-ja"); p.add_argument("--scene-map")
-    p.add_argument("-o", "--out", required=True)
 
     t = sub.add_parser("translate")
     t.add_argument("-i", "--input", required=True); t.add_argument("-o", "--out", required=True)
@@ -109,8 +99,8 @@ def main(argv=None):
     e.add_argument("--backend")
     e.add_argument("--sample-lines", type=int, help="只评按整场景抽样的约 N 行（省 judge 成本；各运行抽到同一批）")
     e.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
-    e.add_argument("--refs", help="参考译文 jsonl（含 id/en/ja/match 字段）→ 报告里加 chrF；ambiguous 的不用")
-    e.add_argument("--ids", help="只评这些行：jsonl（取每行的 id）或每行一个 id 的文本")
+    e.add_argument("--refs", help="官方参考译文 jsonl（scripts/align_official.py 的输出）→ 报告里加 chrF；ambiguous 的不用")
+    e.add_argument("--ids", help="只评这些行：jsonl（取每行的 id，例如 data/gold/gold_sample.jsonl）或每行一个 id 的文本")
     e.add_argument("--tag", help="结果另存为 report.<tag>.json / eval_errors.<tag>.jsonl，不覆盖默认 judge 的结果")
 
     c = sub.add_parser("compare")
@@ -134,17 +124,34 @@ def main(argv=None):
     k.add_argument("-r", "--run", required=True)
     k.add_argument("--langs", default="en,ja")
 
+    sc = sub.add_parser("scrape", help="米游社 wiki 剧情 → JSONL（本地运行，仅个人研究）")
+    sc.add_argument("--chapter", default="config/chapter4_amphoreus.yaml")
+    sc.add_argument("--raw-dir", default="data/raw/miyoushe")
+    sc.add_argument("-o", "--out", default="data/ch4_amphoreus.jsonl")
+    sc.add_argument("--delay", type=float, default=1.5)
+    sc.add_argument("--with-mission", action="store_true", help="同时保留任务步骤文本")
+
     a = ap.parse_args(argv)
 
-    if a.cmd == "mine":
-        rows = mine(a.chs, a.en, a.ja, min_count=a.min_count)
-        write_glossary(rows, a.out)
-        print(f"mined {len(rows)} terms -> {a.out}")
-
-    elif a.cmd == "prepare":
-        segs = from_textmap_diff(a.new_chs, a.old_chs, a.ref_en, a.ref_ja, a.scene_map)
-        dump_jsonl([s.model_dump() for s in segs], a.out)
-        print(f"{len(segs)} new segments -> {a.out}")
+    if a.cmd == "scrape":
+        from collections import Counter
+        from .scrape.miyoushe import fetch, parse_content, to_segments
+        ch = yaml.safe_load(Path(a.chapter).read_text(encoding="utf-8"))
+        parsed = []
+        for q in ch["quests"]:
+            try:
+                title, lines = parse_content(fetch(q["id"], Path(a.raw_dir), a.delay))
+            except Exception as ex:  # noqa: BLE001
+                print(f"[skip] {q['id']} {q.get('title')}: {ex}")
+                continue
+            parsed.append((q["id"], title or q.get("title", ""), lines))
+            kinds = Counter(x["kind"] for x in lines)
+            print(f"{q['id']} {title}: {dict(kinds)}")
+        kinds = ("dialogue", "narration", "option") + (("mission",) if a.with_mission else ())
+        segs = to_segments(parsed, kinds)
+        dump_jsonl(segs, a.out)
+        print(f"{len(segs)} segments, {len({s['scene_id'] for s in segs})} scenes, "
+              f"{len({s['speaker'] for s in segs if s['speaker']})} speakers -> {a.out}")
 
     elif a.cmd == "translate":
         cfg = _load_cfg(a)

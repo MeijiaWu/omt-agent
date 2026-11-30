@@ -26,7 +26,7 @@
 - 日文 critical 合计（3 份）：Qwen 15 → 5，Gemma 15 → 6。
 - 按原规则重选：Gemma 罚分之和 r1 2.313、r2 2.204、r3 2.207，r2 和 r3 相差 0.003，触发平局条款；比 Qwen 罚分之和，r3（1.161）低于 r2（1.203），**选出 `fix2/r3`**。
 - `fix2/r3` 质量验收通过：2 处意思译反已修对；规则 critical 为 0；两个 judge 剩下 3 条 critical，复核为 2 条误报、1 条多余的逗号，必须修的为 0。
-- 统计表：`SUMMARY_trans.md`（修订前）、`SUMMARY_fix.md`（第一轮）、`SUMMARY_fix2.md`（第二轮）。
+- 统计表：`SUMMARY_trans.md`（修订前）、`SUMMARY_fix.md`（第一轮）、`SUMMARY_fix2.md`（第二轮）、`SUMMARY_kb12.md`（v3 vs 上一代 `kb12`/`gemma_kb12` 同口径 3×3 对照）。
 
 ## 口径指纹
 - 第一轮：`kb=5004bc4202022eac`、`code=82e0eebe782429d2`；第二轮：`kb=5004bc4202022eac`、`code=984a8f460c48da57`。

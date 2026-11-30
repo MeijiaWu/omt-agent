@@ -1,4 +1,5 @@
 # 默认配置：全本地（llama.cpp server）。config/local.yaml 额外定义了独立 judge 后端
+data_policy: local_only
 cache_dir: .cache/llm
 
 backends:

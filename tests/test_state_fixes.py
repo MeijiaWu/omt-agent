@@ -1,4 +1,4 @@
-"""2026-11-27 最小修复的回归测试。只用自编假数据。"""
+"""2026-11-27 最小修复的回归测试（见 docs/handover/05_fixes_2026-11-27.md）。只用自编假数据。"""
 import asyncio
 import json
 from pathlib import Path
@@ -15,8 +15,6 @@ from omt.pipeline import Pipeline, load_config
 from omt.qa.mqm import MQMError
 
 ROOT = Path(__file__).resolve().parents[1]
-KB_DIR = ROOT / "tests/fixtures/kb"  # 公开版：自编的示例 KB（真实 KB 不公开）
-
 
 
 def _cfg(tmp_path, sets=()):
@@ -27,7 +25,7 @@ def _cfg(tmp_path, sets=()):
 
 
 def _run(tmp_path, sets=(), segs=None, out="run"):
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     segs = segs or load_jsonl(ROOT / "examples/sample_scene.jsonl")
     return asyncio.run(Pipeline(_cfg(tmp_path, sets), kb, "mock").run(segs, tmp_path / out))
 
@@ -36,7 +34,7 @@ def _run(tmp_path, sets=(), segs=None, out="run"):
 
 class _BreakingEditor(EditorAgent):
     """把每一行都改成丢了占位符的 "x"（带标记的行会变成 critical）。"""
-    async def run(self, segs, prot_text, outs, errors, glossary, attempt=0, prev=None):
+    async def run(self, segs, prot_text, outs, errors, glossary, attempt=0, prev=None, brief=""):
         return {s.id: "x" for s in segs}
 
 
@@ -148,7 +146,7 @@ def test_fix_compares_old_and_new_with_same_reviewer(tmp_path, monkeypatch):
     from omt.fix import fix_run
 
     class AltEditor(EditorAgent):
-        async def run(self, segs, prot_text, outs, errors, glossary, attempt=0, prev=None):
+        async def run(self, segs, prot_text, outs, errors, glossary, attempt=0, prev=None, brief=""):
             return {s.id: outs[s.id] + " Indeed." for s in segs}
 
     monkeypatch.setattr(fx, "EditorAgent", AltEditor)
@@ -159,7 +157,7 @@ def test_fix_compares_old_and_new_with_same_reviewer(tmp_path, monkeypatch):
     dump_jsonl([{"seg_id": "f1", "lang": "en", "category": "accuracy/mistranslation", "severity": "major",
                  "origin": "llm", "span": "go"}], run / "eval_errors.jsonl")
     cfg = _cfg(tmp_path, ["pipeline.langs=[en]"])
-    st = asyncio.run(fix_run(cfg, KnowledgeBase.load(KB_DIR), run, tmp_path / "out", [None], "major", "mock"))
+    st = asyncio.run(fix_run(cfg, KnowledgeBase.load(ROOT / "tests/fixtures/kb"), run, tmp_path / "out", [None], "major", "mock"))
     assert st["en"]["targets"] == 1 and st["en"]["candidates"] > 0
     assert st["en"].get("accepted", 0) == 0 and st["en"]["changed"] == 0
     fl = json.loads((tmp_path / "out/fix_log.json").read_text())["lines"][0]
@@ -175,7 +173,7 @@ def test_fix_syncs_dedup_group(tmp_path, monkeypatch):
     from omt.fix import fix_run
 
     class FirstOnlyEditor(EditorAgent):
-        async def run(self, segs, prot_text, outs, errors, glossary, attempt=0, prev=None):
+        async def run(self, segs, prot_text, outs, errors, glossary, attempt=0, prev=None, brief=""):
             return {"d1": "よし、行こう。"} if any(x.id == "d1" for x in segs) else {}
 
     monkeypatch.setattr(fx, "EditorAgent", FirstOnlyEditor)
@@ -183,8 +181,8 @@ def test_fix_syncs_dedup_group(tmp_path, monkeypatch):
     base = {"scene_id": "s", "speaker": "白厄", "kind": "dialogue", "zh": "好的，走吧。", "en": "OK, let's go.",
             "ja": "好的，走吧。"}  # 同一去重组的两份副本，都有中文残留
     _write_run(run, [{"id": "d1", "order": 1, **base}, {"id": "d2", "order": 2, **base}])
-    cfg = _cfg(tmp_path, ["pipeline.langs=[ja]"])
-    st = asyncio.run(fix_run(cfg, KnowledgeBase.load(KB_DIR), run, tmp_path / "out", [None], backend="mock"))
+    cfg = _cfg(tmp_path, ["pipeline.langs=[ja]", "pipeline.dedup_dialogue=true"])
+    st = asyncio.run(fix_run(cfg, KnowledgeBase.load(ROOT / "tests/fixtures/kb"), run, tmp_path / "out", [None], backend="mock"))
     out = {r["id"]: r["ja"] for r in load_rows(tmp_path / "out/translations.jsonl")}
     assert out["d1"] == "よし、行こう。" and out["d2"] == out["d1"]  # 副本不再分叉
     assert st["ja"]["dedup_synced"] >= 1
@@ -198,10 +196,10 @@ def test_kb_fingerprint_ignores_run_glossary(tmp_path):
     for g, en in ((g1, "Foo"), (g2, "Bar")):
         g.parent.mkdir()
         g.write_text(f"terms:\n- {{zh: 测试词, en: {en}, status: provisional}}\n", encoding="utf-8")
-    a, b = KnowledgeBase.load(KB_DIR, [g1]), KnowledgeBase.load(KB_DIR, [g2])
+    a, b = KnowledgeBase.load(ROOT / "tests/fixtures/kb", [g1]), KnowledgeBase.load(ROOT / "tests/fixtures/kb", [g2])
     assert a.fingerprint()["kb"] == b.fingerprint()["kb"]  # 每次运行自己的术语表不算口径差异
     assert a.fingerprint()["run_glossary"] != b.fingerprint()["run_glossary"]
-    c = KnowledgeBase.load(KB_DIR, exclude=["amphoreus_official.yaml"])
+    c = KnowledgeBase.load(ROOT / "tests/fixtures/kb", exclude=["amphoreus_official.yaml"])
     assert c.fingerprint()["kb"] != a.fingerprint()["kb"]
     fp = eval_fingerprint(a)
     assert fp["judge"] is None and len(fp["code"]) == 16
@@ -270,7 +268,7 @@ def test_kb_notes_carry_no_evidence():
     启发式检查，正则和 2026-11-27 迁移后的扫描一致；命中 E106 的失败模式（备注里的说明被模型当成指令）。"""
     import re
     pat = re.compile(r"verified|ruby|\(\d+|\d+/\d+|20\d\d-|v\d\.\d|found by|\bVO\b|Fandom|transcript", re.I)
-    kb = KnowledgeBase.load(KB_DIR)
+    kb = KnowledgeBase.load(ROOT / "tests/fixtures/kb")
     bad = {z: t.note for z, t in kb.terms.items() if t.note and pat.search(t.note)}
     assert not bad, f"这些 note 里像是证据，移到 evidence：{bad}"
 
@@ -302,7 +300,7 @@ def test_mock_judge_covers_all_rows(tmp_path):
     from omt.evaluate import evaluate
     from omt.pipeline import build_ctx
     _run(tmp_path)
-    cfg, kb = _cfg(tmp_path), KnowledgeBase.load(KB_DIR, [tmp_path / "run/glossary_run.yaml"])
+    cfg, kb = _cfg(tmp_path), KnowledgeBase.load(ROOT / "tests/fixtures/kb", [tmp_path / "run/glossary_run.yaml"])
     rep = asyncio.run(evaluate(load_rows(tmp_path / "run/translations.jsonl"), kb, ["en", "ja"], build_ctx(cfg, kb, "mock")))
     assert rep["en"]["judge_coverage"] == 1.0 and rep["ja"]["judge_coverage"] == 1.0
 

@@ -1,4 +1,5 @@
 # 全本地配置：omt translate ... --config config/local.yaml
+data_policy: local_only
 cache_dir: .cache/llm
 
 backends:

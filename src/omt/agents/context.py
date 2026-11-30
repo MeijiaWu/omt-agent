@@ -10,20 +10,23 @@ import json
 from ..data import Segment
 from .base import Agent
 
-SYSTEM = """You are a narrative analyst for a game localization team working on Honkai: Star Rail (Amphoreus arc).
+SYSTEM = """You are a narrative analyst for a game localization team working on {project_title}.
 Given a chunk of Chinese dialogue, write a short scene brief that helps translators:
 who is speaking to whom, their relationship and attitude, emotional tone, what pronouns/ellipses refer to,
 and any wordplay or double meanings that need care. Do NOT translate the lines.
-Output JSON: {"summary": "<= 120 words, English", "addressing": [{"from": "...", "to": "...", "how": "..."}]}
-"addressing": at most 6 entries, only the non-obvious ones. Keep the whole reply short."""
+Output JSON: {{"summary": "<= 120 words, English"}}"""
 
 
 class ContextAgent(Agent):
     role = "context"
 
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.system = SYSTEM.format(**self.project_vars())
+
     async def run(self, chunk: list[Segment], prev_summary: str = "") -> dict:
         lines = [{"id": s.id, "speaker": s.speaker or "?", "zh": s.text} for s in chunk]
         user = (f"Previous scene brief: {prev_summary or '(start of scene)'}\n\n"
                 f"Lore notes:\n{self.kb.render_lore()}\n\nLines:\n{json.dumps(lines, ensure_ascii=False)}")
-        return await self.ask(SYSTEM, user, meta={"lines": lines, "speakers": [s.speaker for s in chunk]},
+        return await self.ask(self.system, user, meta={"lines": lines, "speakers": [s.speaker for s in chunk]},
                               max_tokens=1000)

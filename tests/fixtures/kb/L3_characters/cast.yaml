@@ -4,18 +4,21 @@
   status: curated
   ja_first_person: 私
   voice: {en: "Calm, courteous and formal.", ja: "落ち着いた丁寧語。"}
+  register: {en: "calm, formal", ja: "丁寧語・落ち着いた口調"}
 - zh: 白厄
   en: Phainon
   ja: ファイノン
   status: curated
   ja_first_person: 僕
   voice: {en: "Warm and earnest young man.", ja: "爽やかな青年口調。"}
+  register: {en: "warm, earnest", ja: "常体・爽やかな青年口調"}
 - zh: 缇宝
   en: Tribbie
   ja: トリビー
   status: curated
   ja_first_person: あたち
   voice: {en: "Cheerful, childlike.", ja: "幼い口調。「し」を「ち」と発音する。"}
+  register: {en: "cheerful, childlike", ja: "常体・幼い口調"}
   ja_bad_patterns: ['[のねよ]ち(?=[！？!?。、…」』―—\s]|$)']
   ja_kana_map: {し: ち}
   ja_kana_keep: [よし]
@@ -24,18 +27,22 @@
   ja: 三月なのか
   status: seed
   voice: {en: "Bubbly and talkative.", ja: "明るくおしゃべり。"}
+  register: {en: "bubbly, casual", ja: "常体・明るい口調"}
 - zh: 丹恒
   en: Dan Heng
   ja: 丹恒
   status: seed
   voice: {en: "Reserved and concise.", ja: "寡黙で簡潔。"}
+  register: {en: "reserved, concise", ja: "常体・寡黙で簡潔"}
 - zh: 刃
   en: Blade
   ja: 刃
   status: seed
   voice: {en: "Terse and cold.", ja: "冷たく短い。"}
+  register: {en: "terse, cold", ja: "常体・冷たく短い"}
 - zh: 开拓者
   en: Trailblazer
   ja: 開拓者
   status: curated
   voice: {en: "Player character.", ja: "プレイヤーキャラクター。"}
+  register: {en: "concise, wry", ja: "常体・簡潔"}
